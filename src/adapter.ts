@@ -2,10 +2,12 @@
  * Agent-scoped prompt injection and setup tool.
  *
  * The persona section, onboarding section, and `laputa_init` tool are installed
- * only for top-level agents and only through the agent's own Cordis scope, so
- * they dispose with the agent and never leak into subagents. Prompt text
- * providers are synchronous, are evaluated once per assembly, and disable
- * variable interpolation so persona prose containing `{{...}}` stays literal.
+ * only for top-level agents that carry the persona (`carriesPersona`: a session
+ * under an exempt preset — Superagent's Executors — gets neither), and only
+ * through the agent's own Cordis scope, so they dispose with the agent and never
+ * leak into subagents. Prompt text providers are synchronous, are evaluated once
+ * per assembly, and disable variable interpolation so persona prose containing
+ * `{{...}}` stays literal.
  * @module dsh-laputa
  */
 
@@ -16,9 +18,9 @@ import type { PersonaCache } from './cache.ts'
 import { describeError } from './domain.ts'
 import { ONBOARDING_SECTION_NAME } from './onboarding.ts'
 import { INIT_TOOL_NAME, registerPersonaTool } from './tool.ts'
-import { isTopLevelAgent } from './top-level.ts'
+import { carriesPersona } from './top-level.ts'
 
-export { isTopLevelAgent } from './top-level.ts'
+export { carriesPersona, isTopLevelAgent, PERSONA_EXEMPT_PRESETS } from './top-level.ts'
 
 /** Stable section name; a scoped section shadows the same name elsewhere. */
 export const PERSONA_SECTION_NAME = 'laputa:persona'
@@ -68,7 +70,7 @@ export function registerPersonaInjection(
   const fibers = new Map<Agent, Fiber[]>()
 
   const install = (agent: Agent): void => {
-    if (!isTopLevelAgent(agent) || fibers.has(agent)) return
+    if (!carriesPersona(agent) || fibers.has(agent)) return
     const session = cache.session(agent)
     const installed: Fiber[] = []
 

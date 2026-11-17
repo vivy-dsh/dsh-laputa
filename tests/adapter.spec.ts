@@ -3,7 +3,7 @@ import type { Agent } from '@deepseek-ai/dsh-agent'
 import type { PromptSection } from '@deepseek-ai/dsh-system-prompt'
 import type { Context } from '@deepseek-ai/cordis'
 import {
-  PERSONA_SECTION_NAME, createOnboardingSection, createPersonaSection, isTopLevelAgent,
+  PERSONA_SECTION_NAME, carriesPersona, createOnboardingSection, createPersonaSection, isTopLevelAgent,
   registerPersonaInjection,
 } from '../src/adapter.ts'
 import { ONBOARDING_SECTION_NAME } from '../src/onboarding.ts'
@@ -22,6 +22,7 @@ function fakeAgent(options: {
   id?: string
   origin?: 'subagent'
   depth?: number
+  preset?: string
   failInstall?: boolean
   noTools?: boolean
 } = {}): FakeAgent {
@@ -42,6 +43,7 @@ function fakeAgent(options: {
       header: {
         ...(options.origin === undefined ? {} : { origin: options.origin }),
         ...(options.depth === undefined ? {} : { delegationDepth: options.depth }),
+        ...(options.preset === undefined ? {} : { agentPreset: options.preset }),
       },
     },
     ctx: {
@@ -201,6 +203,24 @@ describe('top-level agent detection', () => {
   })
 })
 
+describe('persona carriers', () => {
+  it('carries the persona in an ordinary session without a preset', () => {
+    expect(carriesPersona(fakeAgent().agent)).toBe(true)
+  })
+
+  it('carries the persona in the Superagent main Session', () => {
+    expect(carriesPersona(fakeAgent({ preset: 'dsh-superagent-router' }).agent)).toBe(true)
+  })
+
+  it('does not carry the persona in a Superagent Executor', () => {
+    expect(carriesPersona(fakeAgent({ preset: 'dsh-superagent-worker' }).agent)).toBe(false)
+  })
+
+  it('never carries it in a delegated child, whatever the preset', () => {
+    expect(carriesPersona(fakeAgent({ preset: 'dsh-superagent-worker', depth: 1 }).agent)).toBe(false)
+  })
+})
+
 describe('persona section', () => {
   it('uses the stable name, requested order, and disables interpolation', () => {
     const section = createPersonaSection(fakeCache('persona text'), 1)
@@ -258,6 +278,24 @@ describe('injection registration', () => {
     install(context, fakeCache('persona'))
     expect(subagent.injectedWith).toHaveLength(0)
     expect(delegated.injectedWith).toHaveLength(0)
+  })
+
+  it('skips a Superagent Executor while the main Session keeps the persona', () => {
+    const router = fakeAgent({ id: 'router', preset: 'dsh-superagent-router' })
+    const worker = fakeAgent({ id: 'worker', preset: 'dsh-superagent-worker' })
+    const context = fakeContext([router, worker])
+    install(context, fakeCache('persona'))
+    expect(router.sections).toHaveLength(2)
+    expect(router.tools).toHaveLength(1)
+    expect(worker.injectedWith).toHaveLength(0)
+  })
+
+  it('ignores a late Superagent Executor creation', () => {
+    const context = fakeContext()
+    install(context, fakeCache('persona'))
+    const late = fakeAgent({ id: 'late-worker', preset: 'dsh-superagent-worker' })
+    context.emit('agent/created', { agent: late.agent })
+    expect(late.injectedWith).toHaveLength(0)
   })
 
   it('installs when a top-level agent is created later', () => {
