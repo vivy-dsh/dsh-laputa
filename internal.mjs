@@ -5,18 +5,15 @@ function refuse(message) { throw Object.assign(new Error(message), { code: 'LAPU
 
 async function authorizeStage(home, body) {
   if (!body || typeof body !== 'object' || !body.files || typeof body.files !== 'object' || Array.isArray(body.files)
-    || typeof body.ticketId !== 'string' || !body.ticketId || typeof body.subjectId !== 'string' || !body.subjectId) {
-    refuse('Persona staging requires a live subject-bound Dream Ticket')
+    || typeof body.requestId !== 'string' || !body.requestId || typeof body.subjectId !== 'string' || !body.subjectId) {
+    refuse('Persona staging requires a live subject-bound Dream request')
   }
   // Hash the actual owner payload, never an authorization digest supplied by the caller.
   const filesDigest = createHash('sha256').update(JSON.stringify(Object.fromEntries(
     Object.keys(body.files).sort().map(name => [name, body.files[name]]),
   ))).digest('hex')
   const authorization = await callComponent({ home, name: 'evolution', path: '/dream/authorize', body: {
-    ticketId: body.ticketId, subjectId: body.subjectId,
-    // A Ticket may own several Dream Inputs; without this binding Evolution authorizes
-    // against the first one and the frozen plan never matches.
-    ...(typeof body.requestId === 'string' && body.requestId ? { requestId: body.requestId } : {}),
+    requestId: body.requestId, subjectId: body.subjectId,
     scope: 'persona:stage', filesDigest,
     expectedBaseRevision: body.expectedBaseRevision, expectedDraftDigest: body.expectedDraftDigest,
     evidenceIds: body.evidenceIds, summary: body.summary,

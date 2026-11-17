@@ -12,7 +12,7 @@ import { defineTool } from '@deepseek-ai/dsh-tools'
 import type { PersonaCache } from './cache.ts'
 import { describeError } from './domain.ts'
 import { revisionName } from './revision.ts'
-import { isTopLevelAgent } from './top-level.ts'
+import { carriesPersona } from './top-level.ts'
 import { initializePersona } from './write.ts'
 
 /** Stable tool name. */
@@ -86,8 +86,8 @@ export function registerPersonaTool(ctx: Context, cache: PersonaCache): () => vo
     },
     async execute(args, exec) {
       const agent = exec.agent
-      if (agent === undefined || !isTopLevelAgent(agent)) {
-        throw new Error('laputa_init is only available to a top-level agent')
+      if (agent === undefined || !carriesPersona(agent)) {
+        throw new Error('laputa_init is only available to a top-level agent that carries the persona')
       }
       try {
         const base = cache.revisions === undefined

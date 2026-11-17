@@ -130,7 +130,7 @@ describe('panel HTTP API', () => {
     const { cache, store } = storeFixture()
     const owner = new PersonaCandidates(cache)
     const baseline = owner.baseline()
-    const candidate = owner.stage({ ticketId: 'ticket-1', subjectId: 'subject-1', evidenceIds: ['event-1'],
+    const candidate = owner.stage({ requestId: 'ticket-1', subjectId: 'subject-1', evidenceIds: ['event-1'],
       summary: 'Clearer identity', files: { 'IDENTITY.MD': 'reviewed identity' },
       expectedBaseRevision: baseline.revision!, expectedDraftDigest: baseline.draftDigest })
     const body = { candidateId: candidate.candidateId, candidateDigest: candidate.candidateDigest, action: 'approve', confirm: true }

@@ -20,7 +20,7 @@ function fixture(initialized = true, retainRevisions = 0) {
   cache.load()
   const owner = new PersonaCandidates(cache)
   const baseline = owner.baseline()
-  const input: CandidateInput = { ticketId: 'ticket-1', subjectId: 'subject-1', evidenceIds: ['event-2', 'event-1'],
+  const input: CandidateInput = { requestId: 'ticket-1', subjectId: 'subject-1', evidenceIds: ['event-2', 'event-1'],
     summary: 'Use clearer boundaries', files: { 'IDENTITY.MD': 'reviewed identity' },
     expectedBaseRevision: baseline.revision!, expectedDraftDigest: baseline.draftDigest }
   return { directory, revisions, cache, owner, input }

@@ -11,12 +11,12 @@ import { safeRead } from './safe-read.ts'
 
 type Files = Record<PersonaFile, string>
 export interface CandidateInput {
-  ticketId: string; subjectId: string; evidenceIds: string[]; summary: string
+  requestId: string; subjectId: string; evidenceIds: string[]; summary: string
   files: Partial<Files>; expectedBaseRevision: number; expectedDraftDigest: string
 }
 interface Candidate {
   candidateId: string; candidateDigest: string; personaId: string; baseRevision: number
-  draftDigest: string; ticketId: string; subjectId: string; evidenceIds: string[]; summary: string
+  draftDigest: string; requestId: string; subjectId: string; evidenceIds: string[]; summary: string
   files: Files; baseFiles: Files
 }
 interface Decision {
@@ -76,14 +76,14 @@ export class PersonaCandidates {
     this.ensure()
     if (!input || typeof input !== 'object' || !input.files || typeof input.files !== 'object'
       || Object.keys(input.files).some(name => !(ASSEMBLY_FILES as readonly string[]).includes(name))
-      || ![input.ticketId, input.subjectId, input.summary].every(value => typeof value === 'string' && value.trim().length > 0 && value.length <= 8000)
+      || ![input.requestId, input.subjectId, input.summary].every(value => typeof value === 'string' && value.trim().length > 0 && value.length <= 8000)
       || !Array.isArray(input.evidenceIds) || !input.evidenceIds.length || input.evidenceIds.length > 1000
       || !input.evidenceIds.every(id => typeof id === 'string' && id.length > 0 && id.length <= 512)) invalid('invalid proposal provenance')
     // A lost staging response must be recoverable after the human has published
     // or edited the draft. Match the complete original request, never just a ticket.
     for (const name of readdirSync(this.directory).filter(name => /^[a-f0-9]{64}\.json$/.test(name))) {
       const prior = this.read(name.slice(0, -5))
-      if (prior.ticketId !== input.ticketId || prior.subjectId !== input.subjectId
+      if (prior.requestId !== input.requestId || prior.subjectId !== input.subjectId
         || prior.baseRevision !== input.expectedBaseRevision || prior.draftDigest !== input.expectedDraftDigest
         || prior.summary !== input.summary
         || JSON.stringify(prior.evidenceIds) !== JSON.stringify([...new Set(input.evidenceIds)].sort())) continue
@@ -106,7 +106,7 @@ export class PersonaCandidates {
     assemblePersona(bytes(files), this.cache.limits.maxPersonaChars)
     if (digestPersonaFiles(bytes(files)) === digestPersonaFiles(bytes(baseFiles))) invalid('proposal contains no change')
     const payload = { personaId: baseline.personaId, baseRevision: input.expectedBaseRevision,
-      draftDigest: input.expectedDraftDigest, ticketId: input.ticketId, subjectId: input.subjectId,
+      draftDigest: input.expectedDraftDigest, requestId: input.requestId, subjectId: input.subjectId,
       evidenceIds: [...new Set(input.evidenceIds)].sort(), summary: input.summary, files, baseFiles }
     const id = digestOf(JSON.stringify(payload))
     withFileLock(join(this.directory, '.candidate.lock'), () => {
@@ -119,7 +119,7 @@ export class PersonaCandidates {
     const candidate = this.read(id)
     const decision = this.decision(id)
     return { candidateId: id, candidateDigest: id, personaId: candidate.personaId, baseRevision: candidate.baseRevision,
-      ticketId: candidate.ticketId, subjectId: candidate.subjectId, evidenceIds: candidate.evidenceIds,
+      requestId: candidate.requestId, subjectId: candidate.subjectId, evidenceIds: candidate.evidenceIds,
       summary: candidate.summary, status: decision?.status ?? 'pending', ...decision }
   }
   list() {
