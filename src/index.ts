@@ -24,6 +24,12 @@ import { DEFAULT_MAX_PERSONA_CHARS, DEFAULT_MAX_SOURCE_BYTES } from './domain.ts
 import { registerLaputaPanel } from './http.ts'
 import { revisionName, RevisionStore } from './revision.ts'
 
+declare module '@deepseek-ai/cordis' {
+  interface Context {
+    laputaOnboarding: { ready(): boolean }
+  }
+}
+
 export const name = 'laputa'
 export const inject = ['agents']
 
@@ -109,6 +115,7 @@ export function apply(ctx: Context, config: Config): void {
     warn('commands capability not available; /laputa is not registered')
   }
 
+  ctx.provide('laputaOnboarding', { ready: () => !enabled || cache.onboardingText() === '' })
   if (enabled) registerPersonaInjection(ctx, cache, warn)
 
   // The panel API activates only when the host provides both services. Its

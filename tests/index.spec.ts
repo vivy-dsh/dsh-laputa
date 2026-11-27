@@ -69,12 +69,15 @@ function fakeContext(options: {
   const warn: string[] = []
   const commands: CommandDefinition[] = []
   const routes: Array<{ path: string }> = []
+  const services = new Map<string, unknown>()
   const ctx = {
     logger: () => ({
       info: (message: string) => { info.push(message) },
       warn: (message: string) => { warn.push(message) },
     }),
+    provide: (key: string, value: unknown) => services.set(key, value),
     get: (key: string) => {
+      if (services.has(key)) return services.get(key)
       if (key !== 'commands' || options.commands === false) return undefined
       return {
         register(definition: CommandDefinition) {
@@ -181,6 +184,7 @@ describe('apply when enabled', () => {
     const entry = fakeAgent()
     const harness = fakeContext({ agents: [entry] })
     apply(harness.ctx, { enabled: true, personaId: 'vivy', sourceDir: persona, stateDir: join(root, 'state') })
+    expect(harness.ctx.get('laputaOnboarding')?.ready()).toBe(true)
     expect(harness.info.join('\n')).toContain('loaded')
     expect(harness.info.join('\n')).toContain('revision r000001')
     expect(existsSync(join(root, 'state', 'current.json'))).toBe(true)
@@ -209,6 +213,7 @@ describe('apply when enabled', () => {
       sourceDir: join(root, 'missing'),
       stateDir: join(root, 'state'),
     })).not.toThrow()
+    expect(harness.ctx.get('laputaOnboarding')?.ready()).toBe(false)
     expect(harness.info.join('\n')).toContain('not initialized')
     expect(entry.sections).toHaveLength(2)
     expect(entry.sections[1]?.name).toBe('laputa:onboarding')
@@ -227,6 +232,7 @@ describe('apply when enabled', () => {
       sourceDir: persona,
       stateDir: join(root, 'state'),
     })).not.toThrow()
+    expect(harness.ctx.get('laputaOnboarding')?.ready()).toBe(false)
     expect(harness.info.join('\n')).toContain('not initialized')
     expect(harness.info.join('\n')).toContain('MISSION.MD')
     expect(sectionText(entry.sections[1])).toContain('MISSION.MD')
