@@ -96,6 +96,10 @@ function fakeContext(options: {
         get: (key: string) => {
           if (key === 'webServer') {
             return {
+              // The internal-proposals channel calls `registerComponentInternal`, which
+              // reads `webServer.port` before registering the route. Without it every
+              // mount threw an unhandled rejection and the assertion below still passed.
+              port: 3082,
               register(route: { path: string }) {
                 routes.push(route)
                 return () => {}

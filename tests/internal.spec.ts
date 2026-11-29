@@ -11,7 +11,10 @@ afterEach(() => { if (home === undefined) delete process.env.DSH_HOME; else proc
 
 function fixture() {
   const candidates = { stage: vi.fn(() => ({ candidateId: 'candidate-1' })), baseline: vi.fn(), status: vi.fn() }
-  registerLaputaInternal({ webServer: {} }, candidates)
+  // `registerComponentInternal` really reads `webServer.port` before it hands off to the
+  // mocked `register`, so a bare `{}` threw "Component web server port is unavailable"
+  // as an unhandled rejection in every case of this file.
+  registerLaputaInternal({ webServer: { port: 3082 } }, candidates)
   const registration = transport.register.mock.calls[0]![1]
   const body = { subjectId: 'subject-1', requestId: 'request-1', files: { 'MISSION.MD': 'mission', 'IDENTITY.MD': 'reviewed' },
     expectedBaseRevision: 3, expectedDraftDigest: 'draft-digest', evidenceIds: ['event-1'], summary: 'Refine persona' }
