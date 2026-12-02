@@ -37,6 +37,8 @@ export function registerLaputaInternal(ctx, candidates) {
           return candidates.stage(body)
         }
         if (method === 'POST' && path === '/candidates/status') return candidates.status(body?.candidateId)
+        // Read-only: the approval board needs to list what is waiting; deciding keeps its own route.
+        if (method === 'POST' && path === '/candidates') return { ok: true, candidates: candidates.list() }
         throw Object.assign(new Error('Unknown Laputa owner operation'), { code: 'LAPUTA_OPERATION_UNKNOWN' })
       } catch (error) {
         if (error?.code && !String(error.code).startsWith('LAPUTA_')) error.code = `PERSONA_${String(error.code).toUpperCase()}`
