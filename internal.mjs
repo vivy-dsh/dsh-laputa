@@ -1,28 +1,19 @@
-import { createHash } from 'node:crypto'
-import { callComponent, registerComponentInternal } from '../_shared/ipc.mjs'
+/**
+ * Loopback-only Laputa owner operations.
+ *
+ * Staging is open to the AutoDream chain (2026-12-04 v2): a dream may file at most one persona
+ * proposal per run, but only as a `pending` candidate — `PersonaCandidates.stage` writes into the
+ * candidate directory and never into a persona file, and `MISSION.MD` / `REDLINE.MD` are refused
+ * there. Approval stays on the panel route (`/dsh-laputa/api/candidate/decide`), which carries the
+ * signed-in session check, so no component caller can approve anything.
+ */
+import { registerComponentInternal } from '../_shared/ipc.mjs'
 
-function refuse(message) { throw Object.assign(new Error(message), { code: 'LAPUTA_STAGE_UNAUTHORIZED' }) }
-
-async function authorizeStage(home, body) {
-  if (!body || typeof body !== 'object' || !body.files || typeof body.files !== 'object' || Array.isArray(body.files)
-    || typeof body.requestId !== 'string' || !body.requestId || typeof body.subjectId !== 'string' || !body.subjectId) {
-    refuse('Persona staging requires a live subject-bound Dream request')
-  }
-  // Hash the actual owner payload, never an authorization digest supplied by the caller.
-  const filesDigest = createHash('sha256').update(JSON.stringify(Object.fromEntries(
-    Object.keys(body.files).sort().map(name => [name, body.files[name]]),
-  ))).digest('hex')
-  const authorization = await callComponent({ home, name: 'evolution', path: '/dream/authorize', body: {
-    requestId: body.requestId, subjectId: body.subjectId,
-    scope: 'persona:stage', filesDigest,
-    expectedBaseRevision: body.expectedBaseRevision, expectedDraftDigest: body.expectedDraftDigest,
-    evidenceIds: body.evidenceIds, summary: body.summary,
-  } })
-  if (authorization?.authorized !== true || authorization.subjectId !== body.subjectId
-    || typeof authorization.requestId !== 'string' || !authorization.requestId
-    || typeof authorization.runId !== 'string' || !authorization.runId) {
-    refuse('No matching frozen Dream plan authorizes these exact persona bytes')
-  }
+function refuseDecide() {
+  throw Object.assign(
+    new Error('Persona candidates are decided only from the signed-in panel: POST /dsh-laputa/api/candidate/decide'),
+    { code: 'LAPUTA_APPROVAL_PANEL_ONLY' },
+  )
 }
 
 export function registerLaputaInternal(ctx, candidates) {
@@ -32,13 +23,11 @@ export function registerLaputaInternal(ctx, candidates) {
     async handle({ method, path, body }) {
       try {
         if (method === 'POST' && path === '/baseline') return candidates.baseline()
-        if (method === 'POST' && path === '/candidates/stage') {
-          await authorizeStage(home, body)
-          return candidates.stage(body)
-        }
+        if (method === 'POST' && path === '/candidates/stage') return candidates.stage(body)
         if (method === 'POST' && path === '/candidates/status') return candidates.status(body?.candidateId)
         // Read-only: the approval board needs to list what is waiting; deciding keeps its own route.
         if (method === 'POST' && path === '/candidates') return { ok: true, candidates: candidates.list() }
+        if (method === 'POST' && path === '/candidate/decide') return refuseDecide()
         throw Object.assign(new Error('Unknown Laputa owner operation'), { code: 'LAPUTA_OPERATION_UNKNOWN' })
       } catch (error) {
         if (error?.code && !String(error.code).startsWith('LAPUTA_')) error.code = `PERSONA_${String(error.code).toUpperCase()}`

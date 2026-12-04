@@ -141,3 +141,58 @@ describe('immutable persona candidates', () => {
     }
   })
 })
+
+describe('proposal metadata the panel reads', () => {
+  it('stamps the staging time and keeps the quote a person reviews against', () => {
+    const { owner, input } = fixture()
+    const candidate = owner.stage({ ...input, quote: '我不需要你替我道歉' })
+    expect(candidate.createdAt).toMatch(/^\d{4}-\d{2}-\d{2}T/)
+    expect(candidate.quote).toBe('我不需要你替我道歉')
+    // The list names the file it touches, not the persona id.
+    expect(candidate.changedFiles).toEqual(['IDENTITY.MD'])
+    const detail = owner.detail(candidate.candidateId)
+    expect(detail.quote).toBe('我不需要你替我道歉')
+    expect(detail.diff.files.find(file => file.name === 'IDENTITY.MD')?.changed).toBe(true)
+    // The time is stable across re-reads, so the list can sort on it.
+    expect(owner.status(candidate.candidateId).createdAt).toBe(candidate.createdAt)
+  })
+  it('omits both fields when the producer offered nothing, instead of inventing them', () => {
+    const { owner, input } = fixture()
+    const candidate = owner.stage(input)
+    expect(candidate.quote).toBeUndefined()
+    expect(candidate.createdAt).toMatch(/^\d{4}-/)
+  })
+})
+
+describe('proposal field allowlist', () => {
+  it('accepts a proposal for each self-description file and keeps staging inert', () => {
+    const { owner, revisions, directory } = fixture()
+    const baseline = owner.baseline()
+    for (const [index, name] of ['IDENTITY.MD', 'RELATIONSHIP.MD', 'DREAM.MD', 'DARK.MD'].entries()) {
+      const candidate = owner.stage({
+        requestId: `dream-${index}`, subjectId: 'subject-1', evidenceIds: ['event-1'],
+        summary: `proposal for ${name}`, files: { [name]: `${name} proposed` },
+        expectedBaseRevision: baseline.revision!, expectedDraftDigest: baseline.draftDigest,
+      })
+      expect(owner.detail(candidate.candidateId).files[name as 'IDENTITY.MD']).toBe(`${name} proposed`)
+      // Staging is inert: the live revision and the editable draft both stay untouched.
+      expect(revisions.loadCurrent()?.revision).toBe(1)
+    }
+    expect(readFileSync(join(directory, 'IDENTITY.MD'), 'utf8')).toBe('identity')
+  })
+  it.each(['MISSION.MD', 'REDLINE.MD'])('refuses %s from an automatic producer', name => {
+    const { owner } = fixture()
+    const baseline = owner.baseline()
+    try {
+      owner.stage({
+        requestId: 'dream-forbidden', subjectId: 'subject-1', evidenceIds: ['event-1'],
+        summary: 'rewrite the assignment', files: { [name]: 'hijacked' },
+        expectedBaseRevision: baseline.revision!, expectedDraftDigest: baseline.draftDigest,
+      })
+      throw new Error('expected the forbidden field to be refused')
+    } catch (error) {
+      expect((error as { code?: string }).code).toBe('proposal_field_forbidden')
+    }
+    expect(owner.list()).toHaveLength(0)
+  })
+})

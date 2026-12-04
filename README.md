@@ -247,8 +247,20 @@ Useful commands in a session:
 ## 人格候选（提案）
 
 Owner-controlled proposals live in the candidate directory (`candidates/`), one
-content-addressed JSON per proposal, written by the Evolution/Dream hand-off.
+content-addressed JSON per proposal. Since AutoDream v2 (2026-12-04) the dream chain
+stages them over the loopback component channel; staging stays inert — it writes a
+`pending` candidate and never a persona file. The 2026-12-03 hand-off that wrote them
+is still archived, not revived.
 
+- A staged proposal may only name `IDENTITY.MD`, `RELATIONSHIP.MD`, `DREAM.MD` or
+  `DARK.MD`; anything else (notably `MISSION.MD` and `REDLINE.MD`, which are the
+  owner's assignment and the owner's boundary) is refused with
+  `proposal_field_forbidden`. The check lives in `PersonaCandidates.stage`, so a
+  mis-filtered caller cannot get around it.
+- Each candidate records `createdAt` and, when the producer supplies one, `quote` —
+  the owner's own words the proposal rests on. `status()` also reports `changedFiles`,
+  so the approval panel names the file instead of the persona id. Candidates written
+  before 2026-12-04 simply lack the two fields.
 - `POST /candidate/decide` requires the loopback/session guards, JSON, the
   reviewed `candidateDigest` and `confirm: true`. Nothing is published by any
   other route.

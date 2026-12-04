@@ -5,7 +5,7 @@ import { assemblePersona, digestPersonaFiles } from './assemble.ts'
 import { atomicWriteFile, digestOf, withFileLock, writeJsonAtomic } from './atomic.ts'
 import { ensurePersonaDirectory } from './binding.ts'
 import type { PersonaCache } from './cache.ts'
-import { ASSEMBLY_FILES, PersonaError, type PersonaFile } from './domain.ts'
+import { ASSEMBLY_FILES, PersonaError, PROPOSAL_FILES, type PersonaFile } from './domain.ts'
 import { diffPersonaFiles } from './diff.ts'
 import { safeRead } from './safe-read.ts'
 
@@ -13,11 +13,17 @@ type Files = Record<PersonaFile, string>
 export interface CandidateInput {
   requestId: string; subjectId: string; evidenceIds: string[]; summary: string
   files: Partial<Files>; expectedBaseRevision: number; expectedDraftDigest: string
+  /** The owner's own words the proposal rests on, verbatim. Shown when a person decides. */
+  quote?: string
 }
 interface Candidate {
   candidateId: string; candidateDigest: string; personaId: string; baseRevision: number
   draftDigest: string; requestId: string; subjectId: string; evidenceIds: string[]; summary: string
   files: Files; baseFiles: Files
+  /** When the proposal was staged. Absent on candidates written before 2026-12-04. */
+  createdAt?: string
+  /** The owner's words it cites, verbatim. Absent when the producer had none to offer. */
+  quote?: string
 }
 interface Decision {
   status: 'approved' | 'rejected'; decidedAt: string
@@ -78,7 +84,14 @@ export class PersonaCandidates {
       || Object.keys(input.files).some(name => !(ASSEMBLY_FILES as readonly string[]).includes(name))
       || ![input.requestId, input.subjectId, input.summary].every(value => typeof value === 'string' && value.trim().length > 0 && value.length <= 8000)
       || !Array.isArray(input.evidenceIds) || !input.evidenceIds.length || input.evidenceIds.length > 1000
-      || !input.evidenceIds.every(id => typeof id === 'string' && id.length > 0 && id.length <= 512)) invalid('invalid proposal provenance')
+      || !input.evidenceIds.every(id => typeof id === 'string' && id.length > 0 && id.length <= 512)
+      || (input.quote !== undefined && (typeof input.quote !== 'string' || input.quote.length > 4000))) invalid('invalid proposal provenance')
+    // An automatic producer may only rewrite the four self-description files. This is
+    // the owner-side invariant: it holds even when the caller's own filter is wrong.
+    for (const name of Object.keys(input.files)) {
+      if ((PROPOSAL_FILES as readonly string[]).includes(name)) continue
+      throw new PersonaError('proposal_field_forbidden', `persona proposals may not write ${name}`)
+    }
     // A lost staging response must be recoverable after the human has published
     // or edited the draft. Match the complete original request, never just a ticket.
     for (const name of readdirSync(this.directory).filter(name => /^[a-f0-9]{64}\.json$/.test(name))) {
@@ -107,7 +120,10 @@ export class PersonaCandidates {
     if (digestPersonaFiles(bytes(files)) === digestPersonaFiles(bytes(baseFiles))) invalid('proposal contains no change')
     const payload = { personaId: baseline.personaId, baseRevision: input.expectedBaseRevision,
       draftDigest: input.expectedDraftDigest, requestId: input.requestId, subjectId: input.subjectId,
-      evidenceIds: [...new Set(input.evidenceIds)].sort(), summary: input.summary, files, baseFiles }
+      evidenceIds: [...new Set(input.evidenceIds)].sort(), summary: input.summary, files, baseFiles,
+      // The proposal carries its own timestamp: the panel sorts by it and no reader has to guess.
+      createdAt: new Date().toISOString(),
+      ...(input.quote === undefined || input.quote.trim() === '' ? {} : { quote: input.quote }) }
     const id = digestOf(JSON.stringify(payload))
     withFileLock(join(this.directory, '.candidate.lock'), () => {
       if (!existsSync(this.path(id))) writeJsonAtomic(this.path(id), { candidateId: id, candidateDigest: id, ...payload })
@@ -120,7 +136,12 @@ export class PersonaCandidates {
     const decision = this.decision(id)
     return { candidateId: id, candidateDigest: id, personaId: candidate.personaId, baseRevision: candidate.baseRevision,
       requestId: candidate.requestId, subjectId: candidate.subjectId, evidenceIds: candidate.evidenceIds,
-      summary: candidate.summary, status: decision?.status ?? 'pending', ...decision }
+      summary: candidate.summary, status: decision?.status ?? 'pending',
+      // Which files this proposal actually touches: the panel names them instead of a persona id.
+      changedFiles: ASSEMBLY_FILES.filter(name => candidate.files[name] !== candidate.baseFiles[name]),
+      ...(candidate.createdAt === undefined ? {} : { createdAt: candidate.createdAt }),
+      ...(candidate.quote === undefined ? {} : { quote: candidate.quote }),
+      ...decision }
   }
   list() {
     if (!existsSync(this.directory)) return []

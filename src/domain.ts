@@ -38,6 +38,14 @@ export const OPTIONAL_FILES: ReadonlySet<PersonaFile> = new Set([
   'DARK.MD',
 ])
 
+/**
+ * Files an automatic proposal producer may write. Everything else belongs to the
+ * owner: MISSION.MD is the assignment they gave this agent, REDLINE.MD is the
+ * boundary they drew — a self-authored candidate must never reach either, and
+ * the check lives here (owner side) rather than in the caller.
+ */
+export const PROPOSAL_FILES = ['IDENTITY.MD', 'RELATIONSHIP.MD', 'DREAM.MD', 'DARK.MD'] as const
+
 /** Default per-file byte cap (64 KiB). */
 export const DEFAULT_MAX_SOURCE_BYTES = 64 * 1024
 
@@ -61,6 +69,7 @@ export type PersonaErrorCode =
   | 'identity_assignment_required'
   | 'persona_character_budget_exceeded'
   | 'unknown_persona_file'
+  | 'proposal_field_forbidden'
   | 'persona_file_changed'
   | 'persona_draft_stale'
   | 'revision_conflict'

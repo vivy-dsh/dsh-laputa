@@ -97,6 +97,21 @@ window.__ModuleLoader__.load({
       .lp-diff-line.add{background:rgba(26,127,75,.1);color:var(--lp-ok)}
       .lp-diff-line.remove{background:rgba(196,59,59,.1);color:var(--lp-bad)}
       .lp-diff-marker{flex:none;width:8px;text-align:center;opacity:.75}
+      /* 人格进化提案：一行一条候选，标题是它改的文件，正文是一句理由 */
+      .lp-agenda{display:flex;flex-direction:column;gap:6px;margin-top:8px}
+      .lp-cand-row{grid-template-columns:170px minmax(0,1fr) auto auto;font-size:12.5px}
+      .lp-cand-file{font-family:ui-monospace,SFMono-Regular,Menlo,Consolas,monospace;font-size:11.5px;color:var(--lp-fg2);word-break:break-all}
+      .lp-cand-summary{min-width:0;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+      .lp-chips{display:inline-flex;align-items:center;gap:6px}
+      .lp-chip.ok{border-color:rgba(26,127,75,.35);background:rgba(26,127,75,.08);color:var(--lp-ok)}
+      .lp-chip.bad{border-color:rgba(196,59,59,.35);background:rgba(196,59,59,.08);color:var(--lp-bad)}
+      .lp-quote{margin:2px 0 8px;padding:9px 11px;border-left:3px solid var(--lp-brand);border-radius:0 8px 8px 0;background:var(--lp-bg1);font-size:12.5px;color:var(--lp-fg);white-space:pre-wrap;word-break:break-word}
+      .lp-quote-label{display:block;margin-bottom:3px;font-size:11px;color:var(--lp-fg3)}
+      .lp-pane{margin:0 0 8px;padding:9px 11px;border:1px solid var(--lp-line);border-radius:8px;background:var(--lp-bg2);font:11.5px/1.6 ui-monospace,SFMono-Regular,Menlo,Consolas,monospace;white-space:pre-wrap;word-break:break-word;max-height:280px;overflow:auto}
+      .lp-evidence{margin:4px 0 10px;padding-left:18px;display:flex;flex-direction:column;gap:2px;font-size:11.5px;color:var(--lp-fg3)}
+      .lp-btn.danger{border-color:rgba(196,59,59,.42);background:rgba(196,59,59,.07);color:var(--lp-bad)}
+      .lp-btn.danger:hover{background:rgba(196,59,59,.14)}
+      .lp-detail-head{display:flex;align-items:center;justify-content:space-between;gap:10px;flex-wrap:wrap}
       @media (max-width:760px){.lp-files{grid-template-columns:1fr}.lp-file-list{flex-direction:row;overflow-x:auto;padding-bottom:4px}.lp-file{min-width:180px}.lp-dots{max-width:100%}.lp-head{flex-direction:column;gap:8px}.lp-history-row{grid-template-columns:58px minmax(0,1fr) auto}.lp-history-time{display:none}}
     `
 
@@ -150,9 +165,52 @@ window.__ModuleLoader__.load({
       )
     }
 
+    /** Proposal states, as a person reads them. */
+    const CANDIDATE_STATUS = { pending: '待审阅', approved: '已发布', rejected: '已拒绝' }
+
+    /** When a proposal was staged. Records written before the field existed say so instead of "—". */
+    function fmtWhen(value) {
+      const at = Date.parse(value ?? '')
+      if (!Number.isFinite(at)) return '时间未知'
+      return new Date(at).toLocaleString('zh-CN', { hour12: false, month: '2-digit', day: '2-digit', hour: '2-digit', minute: '2-digit' })
+    }
+
+    /** An evidence id is a 64-hex digest: show both ends, not the middle. */
+    function shortEvent(id) {
+      const text = String(id ?? '')
+      const match = /^event:([a-f0-9]{6})[a-f0-9]*([a-f0-9]{4})$/.exec(text)
+      return match ? `event:${match[1]}…${match[2]}` : text.slice(0, 24)
+    }
+
+    /**
+     * Line-level diff for a set of persona files — the same classes the 版本 view uses, so a proposal
+     * and a revision read the same way, and both go through CSS instead of inline styles.
+     * A plain helper rather than a component: it renders inside its caller's tree.
+     */
+    function diffFiles(files, { onlyChanged = true, empty = '没有可显示的差异。' } = {}) {
+      const shown = (files ?? []).filter(file => !onlyChanged || file.changed === true)
+      if (!shown.length) return h('p', { className: 'lp-empty' }, empty)
+      return h('div', { className: 'lp-diff' }, ...shown.map(file => h('div', { className: 'lp-diff-file', key: file.name },
+        h('div', { className: 'lp-diff-file-head' },
+          h('span', { className: 'lp-diff-file-name' }, file.name),
+          file.changed
+            ? h('span', { className: 'lp-diff-stat' }, `+${file.added} -${file.removed}`)
+            : h('span', { className: 'lp-diff-none' }, '无变化'),
+          file.truncated ? h('span', { className: 'lp-badge' }, '整文件已变化（超出差异上限）') : null),
+        file.changed && file.hunks.length > 0
+          ? h('div', { className: 'lp-diff-hunks' }, ...file.hunks.map((hunk, hunkIndex) =>
+            h('div', { className: 'lp-hunk', key: hunkIndex },
+              h('div', { className: 'lp-hunk-head' }, `@@ -${hunk.oldStart},${hunk.oldLines} +${hunk.newStart},${hunk.newLines} @@`),
+              ...hunk.lines.map((line, lineIndex) => h('div', { key: lineIndex, className: `lp-diff-line ${line.kind}` },
+                h('span', { className: 'lp-diff-marker' }, line.kind === 'add' ? '+' : line.kind === 'remove' ? '-' : ' '),
+                line.text)))))
+          : null)))
+    }
+
     function PersonaCandidates() {
       const [items, setItems] = useState(null)
       const [detail, setDetail] = useState(null)
+      const [openId, setOpenId] = useState('')
       const [error, setError] = useState('')
       const [notice, setNotice] = useState('')
       const [busy, setBusy] = useState(false)
@@ -165,7 +223,7 @@ window.__ModuleLoader__.load({
       }
       useEffect(() => { void refresh() }, [])
       const select = async item => {
-        setBusy(true); setError(''); setConfirmed(false)
+        setBusy(true); setError(''); setConfirmed(false); setOpenId(item.candidateId)
         try { setDetail((await api(`/candidate?id=${encodeURIComponent(item.candidateId)}`)).candidate) }
         catch (err) { setError(err.message) }
         finally { setBusy(false) }
@@ -188,32 +246,55 @@ window.__ModuleLoader__.load({
         }
         finally { setBusy(false) }
       }
+      const changed = (detail?.changedFiles ?? []).filter(Boolean)
       return h('div', { className: 'lp-stack' },
-        h('section', { className: 'lp-card' }, h('div', { className: 'lp-card-title' }, '人格进化提案',
-          h('button', { className: 'lp-btn', disabled: busy, onClick: refresh }, '刷新')),
-        h('p', { className: 'lp-note' }, '审阅来源和差异后确认发布。批准后草稿会同步为已发布内容；若草稿里有人工编辑，则保留你的修改并提示。已有会话继续使用原版本。'),
-        error ? h('p', { role: 'alert', className: 'lp-inline-error' }, error) : null,
-        notice ? h('p', { role: 'status', className: 'lp-note' }, notice) : null,
-        items === null ? h('p', null, '正在加载…') : items.length === 0 ? h('p', { className: 'lp-empty' }, '暂无人格提案')
-          : items.map(item => h('button', { key: item.candidateId, className: 'lp-history-row', disabled: busy, onClick: () => select(item) },
-            h('span', null, `r${item.baseRevision}`), h('span', null, item.summary),
-            h('span', null, ({ pending: '待审阅', approved: '已发布', rejected: '已拒绝' })[item.status])))),
-        detail ? h('section', { className: 'lp-card' }, h('h3', { className: 'lp-card-title' }, detail.summary),
-          h('p', { style: { overflowWrap: 'anywhere' } }, `来源工单：${detail.ticketId} · 主体：${detail.subjectId}`),
-          h('details', null, h('summary', null, `独立事实来源（${detail.evidenceIds.length}）`),
-            h('ul', null, detail.evidenceIds.map(id => h('li', { key: id }, id)))),
-          h('p', { className: 'lp-note', style: { overflowWrap: 'anywhere' } }, `提案摘要：${detail.candidateDigest}`),
-          detail.diff.files.filter(file => file.changed).map(file => h('div', { key: file.name }, h('h4', null, file.name),
-            file.truncated ? h('p', null, '差异过长，部分内容已省略。请展开完整内容审阅。') : null,
-            h('pre', { style: { whiteSpace: 'pre-wrap', overflowWrap: 'anywhere' } }, file.hunks.flatMap(hunk => hunk.lines.map(line =>
-              `${line.kind === 'add' ? '+' : line.kind === 'remove' ? '-' : ' '} ${line.text}`)).join('\n')),
-            h('details', null, h('summary', null, '完整原文与候选内容'),
-              h('h5', null, '原文'), h('pre', { style: { whiteSpace: 'pre-wrap', overflowWrap: 'anywhere' } }, detail.baseFiles[file.name]),
-              h('h5', null, '候选内容'), h('pre', { style: { whiteSpace: 'pre-wrap', overflowWrap: 'anywhere' } }, detail.files[file.name])))),
+        h('section', { className: 'lp-card' },
+          h('div', { className: 'lp-card-title' }, '人格进化提案',
+            h('button', { className: 'lp-btn', disabled: busy, onClick: refresh }, '刷新')),
+          h('p', { className: 'lp-note' }, '一条提案只改一份人格文件。批准即发布为新的 revision；若草稿里有人工编辑，会保留你的修改并提示。已有会话继续使用原版本。'),
+          error ? h('p', { role: 'alert', className: 'lp-inline-error' }, error) : null,
+          notice ? h('p', { role: 'status', className: 'lp-note' }, notice) : null,
+          items === null ? h('p', null, '正在加载…')
+            : items.length === 0 ? h('p', { className: 'lp-empty' }, '暂无人格提案。做梦产出的人格提案会出现在这里；技能候选在进化面板审批。')
+              : h('div', { className: 'lp-agenda' }, items.map(item => h('button', {
+                key: item.candidateId,
+                type: 'button',
+                className: `lp-history-row lp-cand-row${openId === item.candidateId ? ' on' : ''}`,
+                disabled: busy,
+                onClick: () => select(item),
+              },
+              h('span', { className: 'lp-cand-file' }, (item.changedFiles ?? []).join('、') || '—'),
+              h('span', { className: 'lp-cand-summary' }, item.summary),
+              h('span', { className: 'lp-note' }, fmtWhen(item.createdAt)),
+              h('span', { className: `lp-chip${item.status === 'approved' ? ' ok' : item.status === 'rejected' ? ' bad' : ''}` },
+                CANDIDATE_STATUS[item.status] ?? item.status))))),
+        detail ? h('section', { className: 'lp-card' },
+          h('div', { className: 'lp-card-title lp-detail-head' },
+            h('span', null, changed.length ? changed.join('、') : '人格提案'),
+            h('span', { className: 'lp-chips' },
+              h('span', { className: 'lp-note' }, `基于 r${detail.baseRevision} · ${fmtWhen(detail.createdAt)}`),
+              h('span', { className: `lp-chip${detail.status === 'approved' ? ' ok' : detail.status === 'rejected' ? ' bad' : ''}` },
+                CANDIDATE_STATUS[detail.status] ?? detail.status))),
+          // His own words first: the rewrite is only justified by them.
+          detail.quote
+            ? h('blockquote', { className: 'lp-quote' },
+              h('span', { className: 'lp-quote-label' }, '他说的原话'), detail.quote)
+            : null,
+          h('p', { className: 'lp-note' }, detail.summary),
+          h('details', null, h('summary', null, `证据 ${detail.evidenceIds.length} 条（做梦时读到的原话）`),
+            h('ul', { className: 'lp-evidence' },
+              ...detail.evidenceIds.slice(0, 60).map(id => h('li', { key: id, className: 'lp-mono' }, shortEvent(id))),
+              detail.evidenceIds.length > 60 ? h('li', null, `…另有 ${detail.evidenceIds.length - 60} 条`) : null)),
+          diffFiles(detail.diff?.files, { empty: '这条提案与当前人格没有差异。' }),
+          h('details', null, h('summary', null, '完整原文与候选内容'),
+            ...(detail.diff?.files ?? []).filter(file => file.changed).map(file => h('div', { key: file.name },
+              h('h4', null, file.name),
+              h('h5', null, '原文'), h('pre', { className: 'lp-pane' }, detail.baseFiles[file.name]),
+              h('h5', null, '候选内容'), h('pre', { className: 'lp-pane' }, detail.files[file.name])))),
           detail.status === 'pending' ? h('div', { className: 'lp-actions' },
             h('label', null, h('input', { type: 'checkbox', checked: confirmed, disabled: busy, onChange: e => setConfirmed(e.target.checked) }), '我已审阅来源和差异，确认此决定'),
-            h('button', { className: 'lp-btn', disabled: busy || !confirmed, onClick: () => decide('approve') }, '批准并发布'),
-            h('button', { className: 'lp-btn', disabled: busy || !confirmed, onClick: () => decide('reject') }, '拒绝提案'))
+            h('button', { className: 'lp-btn primary', disabled: busy || !confirmed, onClick: () => decide('approve') }, '批准并发布'),
+            h('button', { className: 'lp-btn danger', disabled: busy || !confirmed, onClick: () => decide('reject') }, '拒绝提案'))
             : h('p', null, detail.status === 'approved' ? `已发布 r${detail.ownerRef?.revision}` : '已拒绝，未修改人格')) : null)
     }
 
@@ -724,32 +805,7 @@ window.__ModuleLoader__.load({
             revisionError ? h('p', { className: 'lp-inline-error', role: 'alert' }, revisionError) : null,
             files.length === 0
               ? h('p', { className: 'lp-empty' }, '没有可显示的差异。')
-              : h('div', { className: 'lp-diff' }, ...files.map(file => {
-                const changed = file.changed === true
-                return h('div', { className: 'lp-diff-file', key: file.name },
-                  h('div', { className: 'lp-diff-file-head' },
-                    h('span', { className: 'lp-diff-file-name' }, file.name),
-                    changed
-                      ? h('span', { className: 'lp-diff-stat' }, `+${file.added} -${file.removed}`)
-                      : h('span', { className: 'lp-diff-none' }, '无变化'),
-                    file.truncated
-                      ? h('span', { className: 'lp-badge' }, '整文件已变化（超出差异上限）')
-                      : null),
-                  changed && file.hunks.length > 0
-                    ? h('div', { className: 'lp-diff-hunks' }, ...file.hunks.map((hunk, hunkIndex) =>
-                      h('div', { className: 'lp-hunk', key: hunkIndex },
-                        h('div', { className: 'lp-hunk-head' },
-                          `@@ -${hunk.oldStart},${hunk.oldLines} +${hunk.newStart},${hunk.newLines} @@`),
-                        ...hunk.lines.map((line, lineIndex) =>
-                          h('div', {
-                            key: lineIndex,
-                            className: `lp-diff-line ${line.kind}`,
-                          },
-                            h('span', { className: 'lp-diff-marker' },
-                              line.kind === 'add' ? '+' : line.kind === 'remove' ? '-' : ' '),
-                            line.text)))))
-                    : null)
-              })),
+              : diffFiles(files, { onlyChanged: false }),
             revisionView.sameAsLive
               ? null
               : h('div', { className: 'lp-actions' },
