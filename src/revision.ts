@@ -514,6 +514,89 @@ export class RevisionStore {
   }
 
   /**
+   * Publish proposal bytes that were reviewed against an older revision. The proposal
+   * recorded the files exactly as they were when it was made; replaying that change onto
+   * today's files — by comparing each file to its base and copying only the difference —
+   * keeps whichever lines the owner approved since then instead of reverting them.
+   *
+   * The one-line append every dream makes is replayed by anchor (the unchanged line before the
+   * insertion), so concurrent appends to the same file both survive. Any other change is replayed
+   * only when the lines it replaces still sit in exactly one place; otherwise the reviewer is told
+   * to regenerate the proposal from the current version.
+   * @param input - the reviewed proposal, the revision it was built on, and the draft it was
+   *   reviewed against: an unpublished draft edit can only block the change, never accept it.
+   * @returns the new revision and which files had to be merged.
+   */
+  publishCandidateChange(input: {
+    expectedBaseRevision: number | null
+    expectedDraftDigest: string
+    files: Readonly<Record<PersonaFile, Buffer>>
+    baseFiles: Readonly<Record<PersonaFile, Buffer>>
+    candidateId: string
+    budget: DiffBudget
+  }): RebasedPublishResult {
+    return this.withStateLock(() => {
+      const current = this.loadCurrent()
+      this.persistCandidateCommits(current)
+      const baseRevision = input.expectedBaseRevision ?? current?.revision ?? 0
+      const prior = this.candidateCommit(input.candidateId)
+      if (prior) return { current: prior, created: false, rebased: [], merged: [] }
+      if (current === null) {
+        throw new PersonaError('revision_conflict', 'there is no revision to apply the proposal to')
+      }
+      // An unpublished draft edit is the same human already writing those lines: it can only block,
+      // and only the file the proposal changes. A revision published since the proposal — or the
+      // draft sync that follows it — may already carry the change at another place in the file.
+      const draft = readPersonaDraft(this.binding, this.limits)
+      if (draft.initialized && input.expectedDraftDigest !== '' && draft.digest !== input.expectedDraftDigest) {
+        const changed = ASSEMBLY_FILES.filter(name => !(input.files[name] ?? Buffer.alloc(0)).equals(input.baseFiles[name] ?? Buffer.alloc(0)))
+        const untouched = ASSEMBLY_FILES.filter(name => !changed.includes(name))
+        // An unrelated draft edit or a newer revision published on those files: refuse, never overwrite.
+        if (untouched.some(name => !(draft.files[name] ?? Buffer.alloc(0)).equals(input.baseFiles[name] ?? Buffer.alloc(0)))) {
+          throw new PersonaError('persona_file_changed', 'draft changed since proposal creation')
+        }
+      }
+      const rebased: PersonaFile[] = []
+      const merged: PersonaFile[] = []
+      const files = {} as Record<PersonaFile, Buffer>
+      for (const name of ASSEMBLY_FILES) {
+        const target = current.files[name] ?? Buffer.alloc(0)
+        const base = input.baseFiles[name] ?? Buffer.alloc(0)
+        if (input.files[name]?.equals(base)) {
+          // The proposal never touched this file: today's bytes win, even if the owner edited them.
+          files[name] = target.equals(base) ? input.files[name] : target
+          continue
+        }
+        if (baseRevision === current.revision && target.equals(base)) {
+          files[name] = input.files[name]
+          continue
+        }
+        const replay = replayOneLineAppend(base, input.files[name], target)
+        if (replay === null) {
+          throw new PersonaError('revision_conflict', `proposal overlaps a newer edit in ${name}; regenerate it from the current version`)
+        }
+        files[name] = replay
+        rebased.push(name)
+        if (!replay.equals(target.equals(base) ? input.files[name] : target)) merged.push(name)
+      }
+      const assessment = assessPersona(files)
+      if (!assessment.initialized) throw new PersonaError('revision_not_initialized', 'proposal must preserve an initialized persona')
+      for (const name of ASSEMBLY_FILES) {
+        if ((files[name]?.length ?? 0) > this.limits.maxSourceBytes) {
+          throw new PersonaError('source_byte_budget_exceeded', `proposal file too large: ${name}`)
+        }
+      }
+      const assembled = assemblePersona(files, this.limits.maxPersonaChars)
+      const digest = digestPersonaFiles(files)
+      const created = this.createRevisionUnlocked({ files, digest, assembled }, current.revision, null,
+        { actor: 'panel', note: `candidate:${input.candidateId}` })
+      this.writePointer(created)
+      this.persistCandidateCommits(created)
+      return { current: created, created: true, rebased, merged }
+    })
+  }
+
+  /**
    * A draft copied from an older revision must not silently become the next one:
    * that is a rollback in disguise, and it skips the explicit version history.
    */
@@ -864,4 +947,102 @@ export class RevisionStore {
       updatedAt: new Date().toISOString(),
     })
   }
+}
+
+/** How much text the line diff may write before it starts assuming the rest is unchanged. */
+export interface DiffBudget { chars: number }
+
+/** Outcome of applying a reviewed proposal that may have been made against an older revision. */
+export interface RebasedPublishResult extends PublishResult {
+  /** Files whose change had to be replayed onto a newer head. */
+  rebased: PersonaFile[]
+  /** Files where a newer head already held the same change or the owner's own lines. */
+  merged: PersonaFile[]
+}
+
+/**
+ * Copy one file's change from base → proposed onto today's file (target).
+ * @returns the replayed bytes, or null when the two edits cannot be separated cleanly.
+ */
+export function replayOneLineAppend(base: Buffer, proposed: Buffer, target: Buffer): Buffer | null {
+  const baseText = base.toString('utf8')
+  const proposedText = proposed.toString('utf8')
+  const finished = proposedText.length >= baseText.length && proposedText.startsWith(baseText)
+    ? proposedText.slice(baseText.length)
+    : null
+  if (finished !== null) {
+    // A proposal that only appends: the new lines go at the end of today's file, after whatever the
+    // owner has added there since. Nothing is replaced, so nothing can collide.
+    const text = target.toString('utf8') + finished
+    return Buffer.byteLength(text, 'utf8') > 64 * 1024 ? null : Buffer.from(text, 'utf8')
+  }
+  // Any other change replaces lines: they must still sit in exactly one place in today's file,
+  // otherwise a replay could overwrite an edit the owner made after the proposal was reviewed.
+  const targetText = target.toString('utf8')
+  const at = targetText.indexOf(baseText)
+  if (at < 0 || targetText.indexOf(baseText, at + 1) >= 0) return null
+  const text = targetText.slice(0, at) + proposedText + targetText.slice(at + baseText.length)
+  return Buffer.byteLength(text, 'utf8') > 64 * 1024 ? null : Buffer.from(text, 'utf8')
+}
+
+/**
+ * Canonical line diff of a prose file: unchanged lines stay, extra base lines are deleted,
+ * extra proposed lines are inserted. Budget-limited: past it the diff stops being emitted.
+ * @returns the entries from the start of the differing region; `[]` when the region is huge.
+ */
+export function lineDiff(base: string, proposed: string, budget: DiffBudget): LineDiffEntry[] {
+  const a = splitLines(base)
+  const b = splitLines(proposed)
+  let prefix = 0
+  while (prefix < a.length && prefix < b.length && a[prefix] === b[prefix]) prefix += 1
+  let suffix = 0
+  while (suffix < a.length - prefix && suffix < b.length - prefix
+    && a[a.length - 1 - suffix] === b[b.length - 1 - suffix]) suffix += 1
+  const midA = a.slice(prefix, a.length - suffix)
+  const midB = b.slice(prefix, b.length - suffix)
+  if (midA.length === 0 && midB.length === 0) return []
+  if (midA.length === 0) return [{ kind: 'insert', lines: midB }]
+  if (midB.length === 0) return [{ kind: 'delete', lines: midA }]
+  if (midA.length * midB.length > 64 * 1024) {
+    throw new PersonaError('revision_conflict', 'these two versions differ too much to diff exactly')
+  }
+  const table: number[][] = Array.from({ length: midA.length + 1 }, () => new Array<number>(midB.length + 1).fill(0))
+  for (let i = midA.length - 1; i >= 0; i -= 1) {
+    for (let j = midB.length - 1; j >= 0; j -= 1) {
+      table[i]![j] = midA[i] === midB[j] ? table[i + 1]![j + 1]! + 1 : Math.max(table[i + 1]![j]!, table[i]![j + 1]!)
+    }
+  }
+  const entries: LineDiffEntry[] = []
+  const push = (kind: LineDiffEntry['kind'], line: string): void => {
+    const last = entries[entries.length - 1]
+    if (last !== undefined && last.kind === kind) last.lines.push(line)
+    else entries.push({ kind, lines: [line] })
+  }
+  let i = 0, j = 0, written = 0
+  while (i < midA.length || j < midB.length) {
+    if (written > budget.chars) break
+    const left = midA[i]
+    const right = midB[j]
+    if (left !== undefined && right !== undefined && left === right) {
+      push('same', left); i += 1; j += 1; written += left.length
+    } else if (right === undefined || (left !== undefined && table[i + 1]![j]! >= table[i]![j + 1]!)) {
+      push('delete', left as string); i += 1; written += (left as string).length
+    } else {
+      push('insert', right); j += 1; written += right.length
+    }
+  }
+  return entries
+}
+
+/** One run of lines in a canonical diff. */
+export interface LineDiffEntry { kind: 'same' | 'delete' | 'insert'; lines: string[] }
+
+function splitLines(text: string): string[] {
+  const parts: string[] = []
+  let start = 0
+  for (let index = 0; index < text.length; index += 1) {
+    if (text[index] === '\n') { parts.push(text.slice(start, index + 1)); start = index + 1 }
+  }
+  if (start < text.length) parts.push(text.slice(start))
+  return parts
 }

@@ -48,16 +48,51 @@ describe('immutable persona candidates', () => {
     expect(owner.decide(candidate.candidateId, candidate.candidateDigest, 'approve')).toEqual(result)
     expect(owner.stage(input)).toEqual(result)
   })
-  it('refuses stale draft and stale live revision without changing either', () => {
+  it('refuses when a draft edit changes a file the proposal leaves alone', () => {
     const { directory, owner, revisions, input } = fixture()
     const candidate = owner.stage(input)
-    writeFileSync(join(directory, 'IDENTITY.MD'), 'human edit')
+    // The proposal touches IDENTITY.MD only; an unpublished edit elsewhere must still stop it,
+    // because publishing would leave the reviewer's draft version behind for good.
+    writeFileSync(join(directory, 'DARK.MD'), 'a fear the reviewer never saw')
     expect(() => owner.decide(candidate.candidateId, candidate.candidateDigest, 'approve')).toThrow('draft changed')
     expect(revisions.loadCurrent()?.revision).toBe(1)
     expect(owner.status(candidate.candidateId).status).toBe('pending')
+  })
+  it('approves a proposal made against an older revision by replaying only its own change', () => {
+    const { directory, owner, revisions, input } = fixture()
+    const candidate = owner.stage(input)
+    // The owner publishes their own edit after the proposal was staged.
+    writeFileSync(join(directory, 'IDENTITY.MD'), 'identity + owner edit')
     revisions.publish({ expectedBaseRevision: 1, expectedDraftDigest: owner.baseline().draftDigest })
-    expect(() => owner.decide(candidate.candidateId, candidate.candidateDigest, 'approve')).toThrow('base revision')
-    expect(readFileSync(join(directory, 'IDENTITY.MD'), 'utf8')).toBe('human edit')
+    const live = () => revisions.loadCurrent()!.files['IDENTITY.MD'].toString('utf8')
+    expect(live()).toBe('identity + owner edit')
+    const decided = owner.decide(candidate.candidateId, candidate.candidateDigest, 'approve')
+    expect(decided.status).toBe('approved')
+    expect(decided.ownerRef?.revision).toBe(3)
+    expect(decided.rebased).toEqual(['IDENTITY.MD'])
+    // The proposal replaced one line, and that line was still findable: today's surrounding text stays
+    // and only the reviewed line is swapped in.
+    expect(live()).toBe('reviewed identity + owner edit')
+    // The reviewer may read what will actually happen before deciding.
+    expect(owner.detail(candidate.candidateId).rebased).toBe(true)
+  })
+  it('replays a one-line append when the same proposal would otherwise conflict', () => {
+    const { owner, revisions } = fixture()
+    const base = owner.baseline()
+    const identity = (base.files as Record<string, string>)['IDENTITY.MD']
+    const stage = (requestId: string, line: string) => owner.stage({ requestId, subjectId: 's', evidenceIds: [`e-${requestId}`],
+      summary: requestId, files: { 'IDENTITY.MD': `${identity}\n- ${line}\n` },
+      expectedBaseRevision: base.revision!, expectedDraftDigest: base.draftDigest } as CandidateInput)
+    const first = stage('r1', '第一条')
+    const second = stage('r2', '第二条')
+    expect(owner.decide(first.candidateId, first.candidateDigest, 'approve').status).toBe('approved')
+    // Second was staged against revision 1 too: its one line is appended after revision 2's line,
+    // byte for byte what the proposal added, instead of being refused.
+    const decided = owner.decide(second.candidateId, second.candidateDigest, 'approve')
+    expect(decided.status).toBe('approved')
+    expect(decided.rebased).toEqual(['IDENTITY.MD'])
+    const head = revisions.loadCurrent()!.files['IDENTITY.MD'].toString('utf8')
+    expect(head).toBe(`${identity}\n- 第一条\n\n- 第二条\n`)
   })
   it('rejects once, retains its audit record and never changes live content', () => {
     const { owner, revisions, input } = fixture()

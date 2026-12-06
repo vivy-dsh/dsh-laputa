@@ -6,6 +6,7 @@ import { atomicWriteFile, digestOf, withFileLock, writeJsonAtomic } from './atom
 import { ensurePersonaDirectory } from './binding.ts'
 import type { PersonaCache } from './cache.ts'
 import { ASSEMBLY_FILES, PersonaError, PROPOSAL_FILES, type PersonaFile } from './domain.ts'
+import { lineDiff, replayOneLineAppend } from './revision.ts'
 import { diffPersonaFiles } from './diff.ts'
 import { safeRead } from './safe-read.ts'
 
@@ -27,6 +28,8 @@ interface Candidate {
 }
 interface Decision {
   status: 'approved' | 'rejected'; decidedAt: string
+  /** Files whose change was replayed onto a revision newer than the proposal's base. */
+  rebased?: PersonaFile[]
   ownerRef?: { personaId: string; revision: number; contentDigest: string }
   /** Whether the approved bytes also replaced the editable draft; false when a human edit was in the way. */
   draftSynced?: boolean
@@ -149,8 +152,25 @@ export class PersonaCandidates {
   }
   detail(id: string) {
     const candidate = this.read(id)
+    const current = this.cache.revisions?.loadCurrent() ?? null
+    // Reviewing against today's files is what approving does: show that diff when the head moved.
+    const head = current !== null && current.revision > candidate.baseRevision
+      ? Object.fromEntries(ASSEMBLY_FILES.map(name => [name, current.files[name] ?? Buffer.alloc(0)])) as Record<PersonaFile, Buffer>
+      : null
+    const rebased = head !== null && ASSEMBLY_FILES.some(name => this.replayOk(candidate, name, head))
     return { ...this.status(id), draftDigest: candidate.draftDigest, files: candidate.files, baseFiles: candidate.baseFiles,
-      diff: diffPersonaFiles(bytes(candidate.baseFiles), bytes(candidate.files), candidate.baseRevision, candidate.baseRevision + 1) }
+      baseRevision: candidate.baseRevision, reviewedAgainst: head !== null ? current!.revision : candidate.baseRevision, rebased,
+      diff: diffPersonaFiles(head ?? bytes(candidate.baseFiles), bytes(candidate.files),
+        head !== null ? current!.revision : candidate.baseRevision, (head !== null ? current!.revision : candidate.baseRevision) + 1) }
+  }
+
+  /** Whether one file of a proposal still applies to today's bytes without a conflict. */
+  private replayOk(candidate: Candidate, name: PersonaFile, head: Record<PersonaFile, Buffer>): boolean {
+    const target = head[name], base = bytes(candidate.baseFiles)[name], proposed = bytes(candidate.files)[name]
+    if (proposed.equals(base)) return true
+    if (target.equals(base)) return true
+    try { lineDiff(base.toString('utf8'), proposed.toString('utf8'), { chars: this.cache.limits.maxPersonaChars }) } catch { return false }
+    return replayOneLineAppend(base, proposed, target) !== null
   }
   decide(id: string, digest: string, action: 'approve' | 'reject') {
     const revisions = this.ready()
@@ -165,9 +185,13 @@ export class PersonaCandidates {
       }
       const decision: Decision = { status: action === 'approve' ? 'approved' : 'rejected', decidedAt: new Date().toISOString() }
       if (action === 'approve') {
-        const result = revisions.publishCandidate({ candidateId: id, files: bytes(candidate.files),
-          expectedBaseRevision: candidate.baseRevision, expectedDraftDigest: candidate.draftDigest })
+        // A proposal made against an older revision is replayed onto today's files instead of
+        // being refused: its own diff is the change, and the owner's lines since then stay.
+        const result = revisions.publishCandidateChange({ candidateId: id, files: bytes(candidate.files),
+          baseFiles: bytes(candidate.baseFiles), expectedBaseRevision: candidate.baseRevision,
+          expectedDraftDigest: candidate.draftDigest, budget: { chars: this.cache.limits.maxPersonaChars } })
         decision.ownerRef = { personaId: candidate.personaId, revision: result.current.revision, contentDigest: result.current.manifest.contentDigest }
+        if (result.rebased.length) decision.rebased = result.rebased
         // Keep the draft on the approved content when nobody edited it concurrently.
         try { decision.draftSynced = this.syncDraft(candidate) } catch { decision.draftSynced = false }
         this.cache.reload()
