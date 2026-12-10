@@ -1,12 +1,12 @@
 /** Owner-controlled immutable proposals. Internal callers may stage, humans alone may decide. */
-import { existsSync, lstatSync, mkdirSync, readdirSync } from 'node:fs'
+import { existsSync, lstatSync, mkdirSync, readFileSync, readdirSync } from 'node:fs'
 import { join } from 'node:path'
 import { assemblePersona, digestPersonaFiles } from './assemble.ts'
 import { atomicWriteFile, digestOf, withFileLock, writeJsonAtomic } from './atomic.ts'
 import { ensurePersonaDirectory } from './binding.ts'
 import type { PersonaCache } from './cache.ts'
 import { ASSEMBLY_FILES, PersonaError, PROPOSAL_FILES, type PersonaFile } from './domain.ts'
-import { lineDiff, replayOneLineAppend } from './revision.ts'
+import { mergeLineChange, type LoadedRevision } from './revision.ts'
 import { diffPersonaFiles } from './diff.ts'
 import { safeRead } from './safe-read.ts'
 
@@ -30,6 +30,8 @@ interface Decision {
   status: 'approved' | 'rejected'; decidedAt: string
   /** Files whose change was replayed onto a revision newer than the proposal's base. */
   rebased?: PersonaFile[]
+  /** Files where the owner's own lines and the proposal's lines both survived the replay. */
+  merged?: PersonaFile[]
   ownerRef?: { personaId: string; revision: number; contentDigest: string }
   /** Whether the approved bytes also replaced the editable draft; false when a human edit was in the way. */
   draftSynced?: boolean
@@ -62,6 +64,17 @@ export class PersonaCandidates {
     this.ready()
     if (existsSync(this.directory) && (lstatSync(this.directory).isSymbolicLink() || !lstatSync(this.directory).isDirectory())) invalid('invalid candidate directory')
     mkdirSync(this.directory, { recursive: true, mode: 0o700 })
+  }
+  /** An existing pending proposal with exactly these bytes, if there is one. */
+  private pendingDuplicate(files: Files, baseFiles: Files) {
+    if (!existsSync(this.directory)) return null
+    for (const name of readdirSync(this.directory).filter(entry => /^[a-f0-9]{64}\.json$/.test(entry))) {
+      const prior = this.read(name.slice(0, -5))
+      if (this.decision(prior.candidateId) !== null) continue
+      if (!ASSEMBLY_FILES.every(file => prior.files[file] === files[file] && prior.baseFiles[file] === baseFiles[file])) continue
+      return this.status(prior.candidateId)
+    }
+    return null
   }
   private path(id: string, suffix = '.json') {
     if (!/^[a-f0-9]{64}$/.test(id)) invalid('invalid candidate id')
@@ -121,6 +134,11 @@ export class PersonaCandidates {
     }
     assemblePersona(bytes(files), this.cache.limits.maxPersonaChars)
     if (digestPersonaFiles(bytes(files)) === digestPersonaFiles(bytes(baseFiles))) invalid('proposal contains no change')
+    // Byte-identical pending proposals are the same proposal. A dream that reads the same evidence
+    // twice files a different requestId with the same text, and approving both appended the same
+    // line twice; identity of content wins over identity of request.
+    const duplicate = this.pendingDuplicate(files, baseFiles)
+    if (duplicate !== null) return duplicate
     const payload = { personaId: baseline.personaId, baseRevision: input.expectedBaseRevision,
       draftDigest: input.expectedDraftDigest, requestId: input.requestId, subjectId: input.subjectId,
       evidenceIds: [...new Set(input.evidenceIds)].sort(), summary: input.summary, files, baseFiles,
@@ -153,24 +171,53 @@ export class PersonaCandidates {
   detail(id: string) {
     const candidate = this.read(id)
     const current = this.cache.revisions?.loadCurrent() ?? null
-    // Reviewing against today's files is what approving does: show that diff when the head moved.
-    const head = current !== null && current.revision > candidate.baseRevision
-      ? Object.fromEntries(ASSEMBLY_FILES.map(name => [name, current.files[name] ?? Buffer.alloc(0)])) as Record<PersonaFile, Buffer>
-      : null
-    const rebased = head !== null && ASSEMBLY_FILES.some(name => this.replayOk(candidate, name, head))
+    // Reviewing against today's files is what approving does. What a person must see is therefore
+    // the file as it will be after the replay, not the candidate's original bytes compared with a
+    // head it was never written against — that comparison showed an appended line as a deletion.
+    const plan = this.plan(candidate, current)
+    const from = current !== null ? current.files : bytes(candidate.baseFiles)
+    const fromRevision = current?.revision ?? candidate.baseRevision
     return { ...this.status(id), draftDigest: candidate.draftDigest, files: candidate.files, baseFiles: candidate.baseFiles,
-      baseRevision: candidate.baseRevision, reviewedAgainst: head !== null ? current!.revision : candidate.baseRevision, rebased,
-      diff: diffPersonaFiles(head ?? bytes(candidate.baseFiles), bytes(candidate.files),
-        head !== null ? current!.revision : candidate.baseRevision, (head !== null ? current!.revision : candidate.baseRevision) + 1) }
+      baseRevision: candidate.baseRevision, reviewedAgainst: fromRevision,
+      rebased: plan.rebased, merged: plan.merged, conflict: plan.conflict,
+      diff: diffPersonaFiles(from, plan.result, fromRevision, fromRevision + 1) }
   }
 
-  /** Whether one file of a proposal still applies to today's bytes without a conflict. */
-  private replayOk(candidate: Candidate, name: PersonaFile, head: Record<PersonaFile, Buffer>): boolean {
-    const target = head[name], base = bytes(candidate.baseFiles)[name], proposed = bytes(candidate.files)[name]
-    if (proposed.equals(base)) return true
-    if (target.equals(base)) return true
-    try { lineDiff(base.toString('utf8'), proposed.toString('utf8'), { chars: this.cache.limits.maxPersonaChars }) } catch { return false }
-    return replayOneLineAppend(base, proposed, target) !== null
+  /**
+   * What approving this proposal would write, computed without writing anything.
+   * `conflict` names the files whose change overlaps today's lines — approving those is refused,
+   * so the panel must say so before a person clicks.
+   */
+  private plan(candidate: Candidate, current: LoadedRevision | null): { result: Record<PersonaFile, Buffer>; rebased: PersonaFile[]; merged: PersonaFile[]; conflict: PersonaFile[] } {
+    const base = bytes(candidate.baseFiles)
+    const wanted = bytes(candidate.files)
+    const rebased: PersonaFile[] = [], merged: PersonaFile[] = [], conflict: PersonaFile[] = []
+    const result = {} as Record<PersonaFile, Buffer>
+    for (const name of ASSEMBLY_FILES) {
+      const target = current !== null ? current.files[name] ?? Buffer.alloc(0) : base[name]
+      if (wanted[name].equals(base[name])) { result[name] = target; continue }
+      if (current === null || current.revision === candidate.baseRevision || target.equals(base[name])) {
+        // Same base, or this file is untouched since: the proposal's own bytes apply as written.
+        result[name] = wanted[name]
+        continue
+      }
+      const replay = mergeLineChange(base[name], wanted[name], target, this.budget)
+      if (replay === null) { conflict.push(name); result[name] = target; continue }
+      result[name] = replay
+      rebased.push(name)
+      if (!replay.equals(wanted[name]) && !replay.equals(target)) merged.push(name)
+    }
+    return { result, rebased, merged, conflict }
+  }
+
+  private get budget(): { chars: number } { return { chars: this.cache.limits.maxPersonaChars } }
+
+  /** Whether every line `text` adds over `base` is already present in `approved`. */
+  private subsumedBy(base: Buffer, text: Buffer, approved: Buffer): boolean {
+    const lines = (buffer: Buffer): string[] => buffer.toString('utf8').split('\n')
+    const baseLines = new Set(lines(base))
+    const approvedLines = new Set(lines(approved))
+    return lines(text).every(line => baseLines.has(line) || approvedLines.has(line))
   }
   decide(id: string, digest: string, action: 'approve' | 'reject') {
     const revisions = this.ready()
@@ -192,8 +239,10 @@ export class PersonaCandidates {
           expectedDraftDigest: candidate.draftDigest, budget: { chars: this.cache.limits.maxPersonaChars } })
         decision.ownerRef = { personaId: candidate.personaId, revision: result.current.revision, contentDigest: result.current.manifest.contentDigest }
         if (result.rebased.length) decision.rebased = result.rebased
-        // Keep the draft on the approved content when nobody edited it concurrently.
-        try { decision.draftSynced = this.syncDraft(candidate) } catch { decision.draftSynced = false }
+        if (result.merged.length) decision.merged = result.merged
+        // Bring the draft along by merging, not by refusing: a draft left behind here is what a later
+        // "publish draft" would turn into a silent deletion of what was just approved.
+        try { decision.draftSynced = this.syncDraft(candidate, result.current.files) } catch { decision.draftSynced = false }
         this.cache.reload()
       }
       writeJsonAtomic(this.path(id, '.decision.json'), decision)
@@ -201,25 +250,36 @@ export class PersonaCandidates {
     })
   }
   /**
-   * Replace the editable draft with the approved bytes only when the draft still
-   * holds exactly what the proposal was based on (or already holds the proposal).
-   * A concurrent human edit wins; the reviewer is told the draft stayed stale.
+   * Carry the approved bytes into the editable draft, file by file.
+   *
+   * Writing them only when the whole draft equals the proposal's base is what let the draft fall
+   * behind: after one approval the next proposal's draft no longer equalled its base, so the sync
+   * silently declined and the next "publish draft" reverted the approved line. Here every file the
+   * proposal touched is *merged* into the draft instead — the proposal's lines land where they
+   * belong and a concurrent hand edit on other lines stays. A file that cannot be merged is left
+   * exactly as it was and the caller records `draftSynced: false`.
+   * @param approved - the bytes that just became live, so the draft converges on what was published.
+   * @returns whether every touched file now carries the approved change.
    */
-  private syncDraft(candidate: Candidate): boolean {
-    const draftDigest = this.cache.status().draftDigest
-    const approved = digestPersonaFiles(bytes(candidate.files))
-    if (draftDigest === approved) return true
-    if (draftDigest !== digestPersonaFiles(bytes(candidate.baseFiles))) return false
+  private syncDraft(candidate: Candidate, approved: Record<PersonaFile, Buffer>): boolean {
+    const base = bytes(candidate.baseFiles)
     const directory = ensurePersonaDirectory(this.cache.binding)
-    try {
-      for (const name of ASSEMBLY_FILES) atomicWriteFile(join(directory, name), Buffer.from(candidate.files[name], 'utf8'), { mode: 0o600 })
-    } catch (error) {
-      // Each file write is atomic, the six together are not: put the base back before failing.
-      for (const name of ASSEMBLY_FILES) {
-        try { atomicWriteFile(join(directory, name), Buffer.from(candidate.baseFiles[name], 'utf8'), { mode: 0o600 }) } catch {}
-      }
-      throw error
+    let complete = true
+    for (const name of ASSEMBLY_FILES) {
+      if (approved[name].equals(base[name]) && candidate.files[name] === candidate.baseFiles[name]) continue
+      const path = join(directory, name)
+      let current: Buffer
+      try { current = readFileSync(path) } catch { complete = false; continue }
+      if (current.equals(approved[name])) continue
+      // The frequent case is a draft that trails the live file by exactly what was just approved:
+      // every line it added is already in `approved`, so the draft's own edits are subsumed. Writing
+      // `approved` is then converge-by-construction; merging would append the same line a second time.
+      const next = current.equals(base[name]) || this.subsumedBy(base[name], current, approved[name])
+        ? approved[name]
+        : mergeLineChange(base[name], approved[name], current, this.budget)
+      if (next === null || next.equals(current)) { complete = false; continue }
+      atomicWriteFile(path, next, { mode: 0o600 })
     }
-    return this.cache.status().draftDigest === approved
+    return complete
   }
 }

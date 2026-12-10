@@ -6,7 +6,7 @@ import { afterEach, describe, expect, it } from 'vitest'
 import { resolvePersonaBinding } from '../src/binding.ts'
 import { PersonaError } from '../src/domain.ts'
 import {
-  CURRENT_FILE, MANIFEST_FILE, REVISIONS_DIR, RevisionStore, readPersonaDraft,
+  CURRENT_FILE, MANIFEST_FILE, REVISIONS_DIR, RevisionStore, lineHunks, mergeLineChange, readPersonaDraft,
 } from '../src/revision.ts'
 import { removeDir, tempDir, writePersona } from './helpers.ts'
 
@@ -510,5 +510,87 @@ describe('revision retention', () => {
     expect(store.list()).toHaveLength(1)
     expect(store.readRevision(1).manifest.revision).toBe(1)
     expect(readFileSync(join(stateDirectory, CURRENT_FILE), 'utf8')).toBe(before)
+  })
+})
+
+describe('stale draft detection', () => {
+  /** Publish whatever the draft currently holds on top of `base`, returning the new revision. */
+  function publishDraft(store: RevisionStore, directory: string, binding: ReturnType<typeof resolvePersonaBinding>, base: number | null) {
+    return store.publish({ expectedBaseRevision: base, expectedDraftDigest: draftDigest(binding) }).current.revision
+  }
+
+  it('refuses a draft whose file is still an older revision, even when other files were edited by hand', () => {
+    const { directory, binding, store } = fixture()
+    const rel2 = '# 关系\n- 起点\n'
+    writeFileSync(join(directory, 'RELATIONSHIP.MD'), rel2)
+    const r1 = publishDraft(store, directory, binding, null)
+    // r2 approves a second relationship line.
+    writeFileSync(join(directory, 'RELATIONSHIP.MD'), `${rel2}- 新的一句\n`)
+    const r2 = publishDraft(store, directory, binding, r1)
+    expect(r2).toBe(2)
+    // The draft then reverts the relationship line but carries a hand edit in another file, so the
+    // draft as a whole equals no revision at all — the shape that used to slip past the check.
+    writeFileSync(join(directory, 'RELATIONSHIP.MD'), rel2)
+    writeFileSync(join(directory, 'REDLINE.MD'), 'hand written boundary')
+    expect(codeOf(() => store.publish({ expectedBaseRevision: r2, expectedDraftDigest: draftDigest(binding) })))
+      .toBe('persona_draft_stale')
+    expect(store.loadCurrent()?.revision).toBe(2)
+    // The relationship line r2 approved is still live.
+    expect(store.loadCurrent()?.files['RELATIONSHIP.MD'].toString('utf8')).toContain('- 新的一句')
+  })
+
+  it('publishes a draft whose every file matches the current revision', () => {
+    const { directory, binding, store } = fixture()
+    const base = store.loadCurrent()?.revision ?? null
+    writeFileSync(join(directory, 'DARK.MD'), 'a new fear\n')
+    const published = store.publish({ expectedBaseRevision: base, expectedDraftDigest: draftDigest(binding) })
+    expect(published.created).toBe(true)
+    expect(published.current.files['DARK.MD'].toString('utf8')).toBe('a new fear\n')
+  })
+
+  it('publishes a forward hand edit that no revision ever held', () => {
+    const { directory, binding, store } = fixture()
+    const base = store.loadCurrent()?.revision ?? null
+    // Nobody has ever published this text, so it is not a rollback in disguise.
+    writeFileSync(join(directory, 'REDLINE.MD'), 'hand written boundary\n')
+    expect(() => store.publish({ expectedBaseRevision: base, expectedDraftDigest: draftDigest(binding) })).not.toThrow()
+  })
+})
+
+describe('line merge', () => {
+  const budget = { chars: 100_000 }
+  const buf = (text: string): Buffer => Buffer.from(text, 'utf8')
+
+  it('replays disjoint line edits instead of refusing the whole file', () => {
+    const base = '# t\n- a\n- b\n- c\n- d\n'
+    const mine = '# t\n- a\n- b\n- c EDITED\n- d\n'
+    const theirs = '# t\n- a MINE\n- b\n- c\n- d\n'
+    expect(mergeLineChange(buf(base), buf(mine), buf(theirs), budget)?.toString()).toBe('# t\n- a MINE\n- b\n- c EDITED\n- d\n')
+  })
+
+  it('keeps both concurrent appends and puts the owner first', () => {
+    const base = '# t\n- a\n'
+    const merged = mergeLineChange(buf(base), buf(`${base}- mine\n`), buf(`${base}- theirs\n`), budget)?.toString()
+    expect(merged).toBe('# t\n- a\n- theirs\n- mine\n')
+  })
+
+  it('refuses only when the two edits touch the same line', () => {
+    const base = '# t\n- a\n- b\n'
+    expect(mergeLineChange(buf(base), buf('# t\n- a\n- b mine\n'), buf('# t\n- a\n- b theirs\n'), budget)).toBeNull()
+  })
+
+  it('treats a missing final newline as the same line, not as a rewrite of it', () => {
+    // A persona file hand-edited into losing its trailing newline must still accept an append.
+    const base = '# t\n- a'
+    const merged = mergeLineChange(buf(base), buf(`${base}\n- b\n`), buf(`${base}\n- own\n`), budget)?.toString()
+    expect(merged).toBe('# t\n- a\n- own\n- b\n')
+  })
+
+  it('returns null rather than a partial script when the diff cannot finish', () => {
+    // A budget of zero stops lineDiff at once; replaying half of it would silently drop the change.
+    const base = '# t\n- a\n- b\n- c\n'
+    const many = `# t\n${Array.from({ length: 40 }, (_, i) => `- n${i}`).join('\n')}\n`
+    expect(lineHunks(base, many, { chars: 0 })).toBeNull()
+    expect(mergeLineChange(buf(base), buf(many), buf(`${base}- own\n`), { chars: 0 })).toBeNull()
   })
 })

@@ -207,6 +207,28 @@ window.__ModuleLoader__.load({
           : null)))
     }
 
+    /**
+     * The replay verdict for one proposal, in words. `reviewedAgainst` is the revision the diff is
+     * computed from, so a proposal made on an older revision shows what merging it does — not the
+     * deletion-looking diff of comparing stale bytes against a newer file.
+     */
+    function mergeNote(detail) {
+      if (detail.status !== 'pending' || detail.rebased === undefined) return null
+      const rebased = detail.rebased ?? []
+      const merged = detail.merged ?? []
+      const conflict = detail.conflict ?? []
+      if (conflict.length > 0) {
+        return h('p', { role: 'alert', className: 'lp-inline-error' },
+          `${conflict.join('、')} 与 r${detail.reviewedAgainst} 里你已经改过的行重叠。批准会被拒绝：请按当前版本重新生成这条提案，或先回退你的改动。`)
+      }
+      if (rebased.length === 0) return null
+      const mergedText = merged.length > 0
+        ? `（${merged.join('、')} 会保留你后来的行）`
+        : ''
+      return h('p', { className: 'lp-note' },
+        `基于 r${detail.baseRevision}，将以 r${detail.reviewedAgainst} 为底合并${mergedText}；下面是合并后的结果，不是原始提案。`)
+    }
+
     function PersonaCandidates() {
       const [items, setItems] = useState(null)
       const [detail, setDetail] = useState(null)
@@ -237,7 +259,9 @@ window.__ModuleLoader__.load({
           setDetail({ ...detail, ...result.candidate }); setConfirmed(false)
           setItems(items.map(item => item.candidateId === detail.candidateId ? result.candidate : item))
           if (action === 'approve' && result.candidate.draftSynced === false) {
-            setNotice('草稿里有未发布的人工编辑，本次没有覆盖；请手动同步，或用「版本 → 回滚」把草稿恢复成已发布版本。')
+            // "You have unsaved edits" was the wrong diagnosis: the draft is *behind* the approved
+            // content, and rolling it back deletes what was just approved. Say what actually happened.
+            setNotice('已发布为新的 revision，但草稿没能自动跟上（里面有与本次改动重叠的人工编辑）。请先在「版本 → 当前」里看一眼草稿差异再发布；不要用回滚来「同步」，那会删掉刚批准的句子。')
           }
         } catch (err) {
           setError(err.code === 'DRAFT_STALE'
@@ -275,6 +299,9 @@ window.__ModuleLoader__.load({
               h('span', { className: 'lp-note' }, `基于 r${detail.baseRevision} · ${fmtWhen(detail.createdAt)}`),
               h('span', { className: `lp-chip${detail.status === 'approved' ? ' ok' : detail.status === 'rejected' ? ' bad' : ''}` },
                 CANDIDATE_STATUS[detail.status] ?? detail.status))),
+          // What approving would actually do to today's files. Saying it plainly is what keeps an
+          // appended line from being read as one the proposal deletes.
+          mergeNote(detail),
           // His own words first: the rewrite is only justified by them.
           detail.quote
             ? h('blockquote', { className: 'lp-quote' },
@@ -466,9 +493,9 @@ window.__ModuleLoader__.load({
           flash(`已发布 r${data.revision}；新会话生效`)
         } catch (failure) {
           await refresh()
-          setError(failure.code === 'REVISION_CONFLICT'
-            ? '版本已在其他位置变化，请刷新状态后再发布。'
-            : failure.message)
+          if (failure.code === 'REVISION_CONFLICT') setError('版本已在其他位置变化，请刷新状态后再发布。')
+          else if (failure.code === 'DRAFT_STALE') setError(`${failure.message}。草稿里的这个文件停在旧版本，直接发布会把它变回旧样子；请先看差异再决定。`)
+          else setError(failure.message)
         } finally {
           setBusy(false)
         }

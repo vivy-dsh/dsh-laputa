@@ -58,23 +58,45 @@ describe('immutable persona candidates', () => {
     expect(revisions.loadCurrent()?.revision).toBe(1)
     expect(owner.status(candidate.candidateId).status).toBe('pending')
   })
-  it('approves a proposal made against an older revision by replaying only its own change', () => {
-    const { directory, owner, revisions, input } = fixture()
-    const candidate = owner.stage(input)
-    // The owner publishes their own edit after the proposal was staged.
-    writeFileSync(join(directory, 'IDENTITY.MD'), 'identity + owner edit')
+  it('replays only the proposal\'s own lines when the owner changed a different line', () => {
+    const { directory, owner, revisions } = fixture()
+    // A five-line file, so the proposal and the owner can touch different lines. (On a one-line file
+    // every change is a change to line 1, and refusing that is the intended behaviour — see the
+    // same-line test below.)
+    const identity = '# 身份\n- 甲\n- 乙\n- 丙\n- 丁\n'
+    writeFileSync(join(directory, 'IDENTITY.MD'), identity)
     revisions.publish({ expectedBaseRevision: 1, expectedDraftDigest: owner.baseline().draftDigest })
+    const baseline = owner.baseline()
+    const candidate = owner.stage({ requestId: 'ticket-lines', subjectId: 's', evidenceIds: ['e1'], summary: '改第三行',
+      files: { 'IDENTITY.MD': identity.replace('- 丙\n', '- 丙（提案改写）\n') },
+      expectedBaseRevision: baseline.revision!, expectedDraftDigest: baseline.draftDigest } as CandidateInput)
+    // The owner publishes their own edit to a different line after the proposal was staged.
+    writeFileSync(join(directory, 'IDENTITY.MD'), identity.replace('- 甲\n', '- 甲（主人改写）\n'))
+    revisions.publish({ expectedBaseRevision: 2, expectedDraftDigest: owner.baseline().draftDigest })
     const live = () => revisions.loadCurrent()!.files['IDENTITY.MD'].toString('utf8')
-    expect(live()).toBe('identity + owner edit')
+    // Before deciding, the panel already knows this one has to be replayed and that it will merge.
+    const preview = owner.detail(candidate.candidateId)
+    expect(preview.rebased).toEqual(['IDENTITY.MD'])
+    expect(preview.merged).toEqual(['IDENTITY.MD'])
+    expect(preview.conflict).toEqual([])
     const decided = owner.decide(candidate.candidateId, candidate.candidateDigest, 'approve')
     expect(decided.status).toBe('approved')
-    expect(decided.ownerRef?.revision).toBe(3)
     expect(decided.rebased).toEqual(['IDENTITY.MD'])
-    // The proposal replaced one line, and that line was still findable: today's surrounding text stays
-    // and only the reviewed line is swapped in.
-    expect(live()).toBe('reviewed identity + owner edit')
-    // The reviewer may read what will actually happen before deciding.
-    expect(owner.detail(candidate.candidateId).rebased).toBe(true)
+    // Disjoint lines: both edits survive. The old whole-file replay refused this outright.
+    expect(live()).toBe('# 身份\n- 甲（主人改写）\n- 乙\n- 丙（提案改写）\n- 丁\n')
+    expect(decided.merged).toEqual(['IDENTITY.MD'])
+  })
+  it('refuses two proposals that change the same line', () => {
+    const { directory, owner, revisions, input } = fixture()
+    const candidate = owner.stage(input)
+    // The owner rewrote the very line this proposal replaces; there is no honest merge.
+    writeFileSync(join(directory, 'IDENTITY.MD'), 'identity + owner edit')
+    revisions.publish({ expectedBaseRevision: 1, expectedDraftDigest: owner.baseline().draftDigest })
+    expect(owner.detail(candidate.candidateId).conflict).toEqual(['IDENTITY.MD'])
+    expect(() => owner.decide(candidate.candidateId, candidate.candidateDigest, 'approve'))
+      .toThrow('overlaps a newer edit in IDENTITY.MD')
+    expect(revisions.loadCurrent()!.files['IDENTITY.MD'].toString('utf8')).toBe('identity + owner edit')
+    expect(owner.status(candidate.candidateId).status).toBe('pending')
   })
   it('replays a one-line append when the same proposal would otherwise conflict', () => {
     const { owner, revisions } = fixture()
@@ -92,7 +114,70 @@ describe('immutable persona candidates', () => {
     expect(decided.status).toBe('approved')
     expect(decided.rebased).toEqual(['IDENTITY.MD'])
     const head = revisions.loadCurrent()!.files['IDENTITY.MD'].toString('utf8')
-    expect(head).toBe(`${identity}\n- 第一条\n\n- 第二条\n`)
+    // Both appends survive, adjacent, with no blank line invented between them. The old replay
+    // concatenated the proposal onto the whole older file, which produced `第一条\n\n第二条`.
+    expect(head).toBe(`${identity}\n- 第一条\n- 第二条\n`)
+  })
+  it('carries the approved bytes into the draft so the next publish cannot revert them', () => {
+    const { directory, owner, revisions } = fixture()
+    const identity = '# 身份\n- 甲\n- 乙\n- 丙\n'
+    writeFileSync(join(directory, 'IDENTITY.MD'), identity)
+    revisions.publish({ expectedBaseRevision: 1, expectedDraftDigest: owner.baseline().draftDigest })
+    const baseline = owner.baseline()
+    const stage = (requestId: string, line: string) => owner.stage({ requestId, subjectId: 's', evidenceIds: [requestId],
+      summary: requestId, files: { 'IDENTITY.MD': `${identity}- ${line}\n` },
+      expectedBaseRevision: baseline.revision!, expectedDraftDigest: baseline.draftDigest } as CandidateInput)
+    const first = stage('r1', '第一条')
+    const second = stage('r2', '第二条')
+    expect(owner.decide(first.candidateId, first.candidateDigest, 'approve').draftSynced).toBe(true)
+    // The second proposal was staged against the same base, so the draft no longer equals its base.
+    // The old sync gave up here and the draft stayed one line behind — and the next publish deleted it.
+    const decided = owner.decide(second.candidateId, second.candidateDigest, 'approve')
+    expect(decided.status).toBe('approved')
+    expect(decided.draftSynced).toBe(true)
+    const draft = readFileSync(join(directory, 'IDENTITY.MD'), 'utf8')
+    expect(draft).toBe(revisions.loadCurrent()!.files['IDENTITY.MD'].toString('utf8'))
+    expect(draft).toContain('- 第一条')
+    expect(draft).toContain('- 第二条')
+    // Publishing the synced draft is now a no-op instead of producing a revision that drops a line.
+    expect(() => revisions.publish({ expectedBaseRevision: revisions.loadCurrent()!.revision,
+      expectedDraftDigest: owner.baseline().draftDigest })).not.toThrow()
+    expect(revisions.loadCurrent()!.files['IDENTITY.MD'].toString('utf8')).toContain('- 第二条')
+  })
+  it('merges an approval into a draft that trails on the same file', () => {
+    const { directory, owner, revisions } = fixture()
+    const identity = '# 身份\n- 甲\n- 乙\n'
+    writeFileSync(join(directory, 'IDENTITY.MD'), identity)
+    revisions.publish({ expectedBaseRevision: 1, expectedDraftDigest: owner.baseline().draftDigest })
+    const baseline = owner.baseline()
+    const candidate = owner.stage({ requestId: 'trail', subjectId: 's', evidenceIds: ['e1'], summary: '加一行',
+      files: { 'IDENTITY.MD': `${identity}- 提案的一行\n` },
+      expectedBaseRevision: baseline.revision!, expectedDraftDigest: baseline.draftDigest } as CandidateInput)
+    // A hand edit to the same file that the proposal never saw, on a different line: it must survive,
+    // and the approved line must land on top of it rather than replacing the file.
+    writeFileSync(join(directory, 'IDENTITY.MD'), `${identity}- 主人手写的一行\n`)
+    const decided = owner.decide(candidate.candidateId, candidate.candidateDigest, 'approve')
+    expect(decided.status).toBe('approved')
+    // Live takes the proposal's line; the draft keeps the hand edit and gains the approved line too.
+    // (Live is not "merged": the published revision equals the proposal, the hand edit was only in
+    // the draft. What must not happen is the draft losing the line the approval just published.)
+    const draft = readFileSync(join(directory, 'IDENTITY.MD'), 'utf8')
+    expect(draft).toContain('- 主人手写的一行')
+    expect(draft).toContain('- 提案的一行')
+    expect(decided.draftSynced).toBe(true)
+  })
+  it('deduplicates a byte-identical pending proposal even under another request id', () => {
+    const { owner, input } = fixture()
+    const first = owner.stage(input)
+    // Same content, same base, different request: a second dream reading the same evidence.
+    const second = owner.stage({ ...input, requestId: 'ticket-2', evidenceIds: ['event-9'] })
+    expect(second.candidateId).toBe(first.candidateId)
+    expect(owner.list()).toHaveLength(1)
+    // Once decided, the same text may be proposed again: that is a new decision for a new run.
+    owner.decide(first.candidateId, first.candidateDigest, 'reject')
+    const again = owner.stage({ ...input, requestId: 'ticket-3', evidenceIds: ['event-10'] })
+    expect(owner.list()).toHaveLength(2)
+    expect(again.status).toBe('pending')
   })
   it('rejects once, retains its audit record and never changes live content', () => {
     const { owner, revisions, input } = fixture()

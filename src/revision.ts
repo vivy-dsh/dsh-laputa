@@ -463,7 +463,7 @@ export class RevisionStore {
       if (current !== null && current.manifest.contentDigest === draft.digest) {
         return { current, created: false }
       }
-      this.assertDraftNotStale(draft.digest, current)
+      this.assertDraftNotStale(draft, current)
 
       const prune = this.retentionCandidates()
       this.verifyRetentionCandidates(prune)
@@ -519,13 +519,13 @@ export class RevisionStore {
    * today's files — by comparing each file to its base and copying only the difference —
    * keeps whichever lines the owner approved since then instead of reverting them.
    *
-   * The one-line append every dream makes is replayed by anchor (the unchanged line before the
-   * insertion), so concurrent appends to the same file both survive. Any other change is replayed
-   * only when the lines it replaces still sit in exactly one place; otherwise the reviewer is told
-   * to regenerate the proposal from the current version.
+   * The line-level edit of each file is replayed by position (see `mergeLineChange`), so two
+   * proposals that touched different lines both survive and a concurrent append no longer moves
+   * the proposal's lines to the end. Only a change that overlaps a line the owner edited since is
+   * refused, and then the reviewer is told which file to regenerate from the current version.
    * @param input - the reviewed proposal, the revision it was built on, and the draft it was
    *   reviewed against: an unpublished draft edit can only block the change, never accept it.
-   * @returns the new revision and which files had to be merged.
+   * @returns the new revision, which files had to be replayed, and which were merged with owner lines.
    */
   publishCandidateChange(input: {
     expectedBaseRevision: number | null
@@ -562,22 +562,25 @@ export class RevisionStore {
       for (const name of ASSEMBLY_FILES) {
         const target = current.files[name] ?? Buffer.alloc(0)
         const base = input.baseFiles[name] ?? Buffer.alloc(0)
-        if (input.files[name]?.equals(base)) {
+        const wanted = input.files[name] ?? Buffer.alloc(0)
+        if (wanted.equals(base)) {
           // The proposal never touched this file: today's bytes win, even if the owner edited them.
-          files[name] = target.equals(base) ? input.files[name] : target
+          files[name] = target
           continue
         }
         if (baseRevision === current.revision && target.equals(base)) {
-          files[name] = input.files[name]
+          files[name] = wanted
           continue
         }
-        const replay = replayOneLineAppend(base, input.files[name], target)
+        const replay = mergeLineChange(base, wanted, target, input.budget)
         if (replay === null) {
           throw new PersonaError('revision_conflict', `proposal overlaps a newer edit in ${name}; regenerate it from the current version`)
         }
         files[name] = replay
         rebased.push(name)
-        if (!replay.equals(target.equals(base) ? input.files[name] : target)) merged.push(name)
+        // "Merged" = the result is neither the proposal nor today's file: the owner's lines and the
+        // proposal's lines both made it in. Comparing against target (as before) was always false.
+        if (!replay.equals(wanted) && !replay.equals(target)) merged.push(name)
       }
       const assessment = assessPersona(files)
       if (!assessment.initialized) throw new PersonaError('revision_not_initialized', 'proposal must preserve an initialized persona')
@@ -599,11 +602,41 @@ export class RevisionStore {
   /**
    * A draft copied from an older revision must not silently become the next one:
    * that is a rollback in disguise, and it skips the explicit version history.
+   *
+   * The check is per file. One whole-document comparison only catches a draft that is byte-for-byte
+   * an old revision, so a draft holding an unrelated hand edit in one file stops being recognisable
+   * — and the old version still published, deleting whatever was approved since. A file that is
+   * exactly some older revision's copy never wins that back: only a person can decide to drop it.
    */
-  private assertDraftNotStale(digest: string, current: LoadedRevision | null): void {
-    if (current === null || current.manifest.contentDigest === digest) return
-    const stale = this.list().find(item => item.contentDigest === digest && !item.current)
-    if (stale) throw new PersonaError('persona_draft_stale', `draft matches revision r${stale.revision}, not the current revision`)
+  private assertDraftNotStale(draft: DraftState, current: LoadedRevision | null): void {
+    if (current === null || current.manifest.contentDigest === draft.digest) return
+    for (const name of ASSEMBLY_FILES) {
+      const bytes = draft.files[name] ?? Buffer.alloc(0)
+      if (bytes.equals(current.files[name] ?? Buffer.alloc(0))) continue
+      const digest = digestOf(bytes)
+      for (const revision of this.revisionNumbers()) {
+        if (revision >= current.revision) continue
+        const manifest = this.readManifestAt(revision)
+        if (manifest?.files[name].digest === digest) {
+          throw new PersonaError(
+            'persona_draft_stale',
+            `${name} in the draft is still r${revision}, but the current revision is r${current.revision}`,
+          )
+        }
+      }
+    }
+  }
+
+  /** Read one revision's manifest only; `null` when that revision is gone (pruned or never there). */
+  private readManifestAt(revision: number): RevisionManifest | null {
+    let raw: string
+    try {
+      raw = readFileSync(join(this.revisionDirectory(revision), MANIFEST_FILE), 'utf8')
+    } catch (error) {
+      if ((error as NodeJS.ErrnoException).code === 'ENOENT') return null
+      throw corrupt(`cannot read revision ${revision} manifest: ${String(error)}`)
+    }
+    return parseManifest(raw, revision, this.binding.personaId)
   }
 
   /**
@@ -961,28 +994,124 @@ export interface RebasedPublishResult extends PublishResult {
 }
 
 /**
- * Copy one file's change from base → proposed onto today's file (target).
- * @returns the replayed bytes, or null when the two edits cannot be separated cleanly.
+ * Give a text a final newline so "the last line" is one line rather than a terminator difference.
+ * A persona file that lost its trailing newline to a hand edit otherwise turns every append into a
+ * rewrite of the last line, which reads as a conflict against any other change.
  */
-export function replayOneLineAppend(base: Buffer, proposed: Buffer, target: Buffer): Buffer | null {
+function withFinalNewline(text: string): string {
+  if (text === '') return ''
+  return text.endsWith('\n') ? text : `${text}\n`
+}
+
+/** One replaced region: lines `[baseStart, baseEnd)` of the normalized base become `lines`. */
+export interface LineHunk {
+  readonly baseStart: number
+  readonly baseEnd: number
+  readonly lines: readonly string[]
+}
+
+/** Edits to replay in one position: the owner's lines first, then the proposal's. */
+const OWNER_FIRST = 0
+const PROPOSAL_SECOND = 1
+
+/**
+ * The line-level edit that turns `base` into `other`, as replaced regions.
+ *
+ * Two edits are mergeable exactly when their regions do not overlap, so this is the shape every
+ * replay works on instead of "these two whole files differ". A hunk covers a run of changed lines;
+ * a pure insertion is the zero-width region where the new lines go. Both texts are read with a
+ * final newline, so line 0 of `a` and line 0 of `a\n` are the same line.
+ * @returns the hunks (coordinates against the newline-normalized base), or `null` when the diff was
+ *   truncated or too large — a partial script would silently drop the rest of the change.
+ */
+export function lineHunks(rawBase: string, rawOther: string, budget: DiffBudget): LineHunk[] | null {
+  const base = withFinalNewline(rawBase)
+  const other = withFinalNewline(rawOther)
+  const baseLines = splitLines(base)
+  const otherLines = splitLines(other)
+  let entries: LineDiffEntry[]
+  try {
+    entries = lineDiff(base, other, budget)
+  } catch {
+    // Too large to diff exactly is the same answer as truncated: this change cannot be replayed.
+    return null
+  }
+  let cursor = 0
+  while (cursor < baseLines.length && cursor < otherLines.length && baseLines[cursor] === otherLines[cursor]) cursor += 1
+  // Mutable while a region is still open; frozen into LineHunk once the region closes.
+  const hunks: Array<{ baseStart: number; baseEnd: number; lines: string[] }> = []
+  for (const entry of entries) {
+    if (entry.kind === 'same') { cursor += entry.lines.length; continue }
+    const open = hunks[hunks.length - 1]
+    if (entry.kind === 'delete') {
+      // Adjacent deletes extend one region, so "replace lines 3–4 with one line" is a single hunk.
+      if (open !== undefined && open.baseEnd === cursor) open.baseEnd = cursor + entry.lines.length
+      else hunks.push({ baseStart: cursor, baseEnd: cursor + entry.lines.length, lines: [] })
+      cursor += entry.lines.length
+      continue
+    }
+    // An insert where a region already ends turns that region into a replacement.
+    if (open !== undefined && open.baseEnd === cursor) open.lines.push(...entry.lines)
+    else hunks.push({ baseStart: cursor, baseEnd: cursor, lines: [...entry.lines] })
+  }
+  const frozen = hunks.map(hunk => ({ baseStart: hunk.baseStart, baseEnd: hunk.baseEnd, lines: hunk.lines }))
+  // A truncated script rebuilds into something other than `other`; refuse rather than merge half.
+  return applyHunks(base, frozen) === other ? frozen : null
+}
+
+/** Rebuild a file by applying replaced regions in ascending order. */
+function applyHunks(base: string, hunks: readonly LineHunk[]): string {
+  const lines = splitLines(base)
+  const parts: string[] = []
+  let cursor = 0
+  for (const hunk of hunks) {
+    parts.push(...lines.slice(cursor, hunk.baseStart), ...hunk.lines)
+    cursor = hunk.baseEnd
+  }
+  parts.push(...lines.slice(cursor))
+  return parts.join('')
+}
+
+/**
+ * Replay one file's change (base → proposed) onto today's bytes (target) line by line.
+ *
+ * Every hunk of the proposal is placed by its `base` coordinates, so two changes that touched
+ * different lines both survive, and a concurrent append no longer drags the proposal's lines to the
+ * end of the file. A hunk conflicts only where it overlaps a region the owner changed since; a
+ * zero-width insertion never overlaps anything, which is what keeps concurrent appends mergeable.
+ * @returns the merged bytes, or `null` when the two edits genuinely overlap (the reviewer must
+ *   regenerate the proposal from the current version).
+ */
+export function mergeLineChange(base: Buffer, proposed: Buffer, target: Buffer, budget: DiffBudget): Buffer | null {
   const baseText = base.toString('utf8')
   const proposedText = proposed.toString('utf8')
-  const finished = proposedText.length >= baseText.length && proposedText.startsWith(baseText)
-    ? proposedText.slice(baseText.length)
-    : null
-  if (finished !== null) {
-    // A proposal that only appends: the new lines go at the end of today's file, after whatever the
-    // owner has added there since. Nothing is replaced, so nothing can collide.
-    const text = target.toString('utf8') + finished
-    return Buffer.byteLength(text, 'utf8') > 64 * 1024 ? null : Buffer.from(text, 'utf8')
-  }
-  // Any other change replaces lines: they must still sit in exactly one place in today's file,
-  // otherwise a replay could overwrite an edit the owner made after the proposal was reviewed.
   const targetText = target.toString('utf8')
-  const at = targetText.indexOf(baseText)
-  if (at < 0 || targetText.indexOf(baseText, at + 1) >= 0) return null
-  const text = targetText.slice(0, at) + proposedText + targetText.slice(at + baseText.length)
-  return Buffer.byteLength(text, 'utf8') > 64 * 1024 ? null : Buffer.from(text, 'utf8')
+  if (proposedText === baseText) return target
+  if (targetText === baseText) return proposed
+  // Both edits are read against the same newline-normalized base, so a missing final newline in any
+  // of the three texts cannot turn one append into a rewrite of the last line.
+  const normalizedBase = withFinalNewline(baseText)
+  const mine = lineHunks(baseText, proposedText, budget)
+  if (mine === null) return null
+  const theirs = lineHunks(baseText, targetText, budget)
+  if (theirs === null) return null
+  // Replaying today's edit onto base must reproduce today's file; otherwise these bytes are not the
+  // ones this proposal was reviewed against and merging would be guesswork.
+  if (applyHunks(normalizedBase, theirs) !== withFinalNewline(targetText)) return null
+  // Overlap is the only conflict: [ps,pe) and [ts,te) intersect. Zero-width ranges never intersect.
+  for (const left of mine) {
+    for (const right of theirs) {
+      if (left.baseStart < right.baseEnd && right.baseStart < left.baseEnd) return null
+    }
+  }
+  const ordered = [
+    ...theirs.map(hunk => ({ hunk, order: OWNER_FIRST })),
+    ...mine.map(hunk => ({ hunk, order: PROPOSAL_SECOND })),
+  ].sort((left, right) => left.hunk.baseStart - right.hunk.baseStart || left.order - right.order || left.hunk.baseEnd - right.hunk.baseEnd)
+  // Output is newline-normalized: every persona file is written with a final newline anyway, and
+  // carrying a missing one through a merge is how "append a line" silently rewrites the last one.
+  const merged = applyHunks(normalizedBase, ordered.map(entry => entry.hunk))
+  return Buffer.byteLength(merged, 'utf8') > 64 * 1024 ? null : Buffer.from(merged, 'utf8')
 }
 
 /**
