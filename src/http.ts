@@ -19,6 +19,7 @@ import type { PersonaCache, PersonaStatus } from './cache.ts'
 import { PersonaCandidates } from './candidates.ts'
 import { diffPersonaFiles } from './diff.ts'
 import { ASSEMBLY_FILES, PersonaError, describeError, type PersonaFile } from './domain.ts'
+import { hasStarted, type EngagementStore } from './engagement.ts'
 import { safeRead } from './safe-read.ts'
 import { isPersonaFile, replacePersonaFile } from './write.ts'
 
@@ -54,6 +55,20 @@ type FileDetails = Record<PersonaFile, PersonaFileDetail>
 
 interface ConfigEntry {
   readonly options: { readonly id?: string }
+}
+
+/** The live-Agent view the engagement route needs. */
+interface AgentView {
+  readonly session: {
+    readonly id: string
+    readonly header: { readonly createdAt: number }
+    snapshotEvents(): readonly { readonly type: string }[]
+  }
+}
+
+/** The agent registry, read for one Session. */
+interface AgentRegistry {
+  get(id: string): AgentView | undefined
 }
 
 interface PersonaConfigEditor {
@@ -203,12 +218,43 @@ function parseRevisionQuery(value: string | null): number | null {
   return Number.isSafeInteger(revision) ? revision : null
 }
 
+/** Read one live Agent by Session id; a Session nobody has open has no panel to serve. */
+function liveAgent(ctx: Context, sessionId: string): AgentView | undefined {
+  const registry = ctx.get('agents') as AgentRegistry | undefined
+  return registry?.get(sessionId)
+}
+
+/** The engagement facts one panel row shows. */
+function engagementView(agent: AgentView, engagement: EngagementStore): {
+  sessionId: string
+  engaged: boolean
+  locked: boolean
+  cutover: string
+} {
+  const session = agent.session
+  return {
+    sessionId: session.id,
+    engaged: engagement.engaged({ id: session.id, createdAt: session.header.createdAt }),
+    locked: hasStarted(session.snapshotEvents()),
+    cutover: engagement.cutover,
+  }
+}
+
 /**
  * Register the panel API. Returns the host's route disposer.
  * @param ctx - child context providing `webServer` and `connection`.
  * @param cache - persona cache backing the panel.
+ * @param candidates - staged persona proposals read by the review page.
+ * @param engagement - per-Session switch; absent disables the engagement route.
+ * @param onSwitch - re-evaluates one Session's persona surfaces after a switch.
  */
-export function registerLaputaPanel(ctx: Context, cache: PersonaCache, candidates = new PersonaCandidates(cache)): () => void {
+export function registerLaputaPanel(
+  ctx: Context,
+  cache: PersonaCache,
+  candidates = new PersonaCandidates(cache),
+  engagement?: EngagementStore,
+  onSwitch?: (sessionId: string) => Promise<void>,
+): () => void {
   const webServer = ctx.get('webServer') as PanelWebServer | undefined
   if (webServer === undefined) return () => {}
 
@@ -298,6 +344,70 @@ export function registerLaputaPanel(ctx: Context, cache: PersonaCache, candidate
 
         if (url.pathname === `${PANEL_PREFIX}/status` && req.method === 'GET') {
           send(res, 200, { ok: true, ...payload(cache) })
+          return
+        }
+
+        if (url.pathname === `${PANEL_PREFIX}/engagement`) {
+          if (engagement === undefined) {
+            failure(res, 503, 'ENGAGEMENT_UNAVAILABLE', '按会话激活当前不可用', '检查人格插件配置后重试')
+            return
+          }
+          if (req.method === 'GET') {
+            const sessionId = url.searchParams.get('sessionId') ?? ''
+            if (sessionId === '') {
+              failure(res, 400, 'SESSION_REQUIRED', '缺少会话标识', '刷新页面后重试')
+              return
+            }
+            const agent = liveAgent(ctx, sessionId)
+            if (agent === undefined) {
+              failure(res, 404, 'SESSION_NOT_FOUND', '这个会话当前没有打开', '刷新页面后重试')
+              return
+            }
+            send(res, 200, { ok: true, ...engagementView(agent, engagement) })
+            return
+          }
+          if (req.method === 'POST') {
+            if (req.headers.origin === undefined) {
+              failure(res, 403, 'ORIGIN_REJECTED', '缺少同源请求信息', '在 DSH 面板内重试')
+              return
+            }
+            if (!requireJson(req)) {
+              failure(res, 415, 'JSON_REQUIRED', '请求必须使用 JSON', '刷新页面后重试')
+              return
+            }
+            const parsed = await readBody(req, 4096)
+            const body = parsed as Record<string, unknown> | null
+            const sessionId = body?.sessionId
+            const switched = body?.engaged
+            if (body === null || typeof body !== 'object' || Array.isArray(parsed)
+              || typeof sessionId !== 'string' || sessionId === ''
+              || typeof switched !== 'boolean'
+              || Object.keys(body).some(key => key !== 'sessionId' && key !== 'engaged')) {
+              failure(res, 400, 'INVALID_REQUEST', '只允许设置 sessionId 与 engaged 布尔值', '刷新页面后重试')
+              return
+            }
+            const agent = liveAgent(ctx, sessionId)
+            if (agent === undefined) {
+              failure(res, 404, 'SESSION_NOT_FOUND', '这个会话当前没有打开', '刷新页面后重试')
+              return
+            }
+            // The first Turn fixes the switch: a conversation already written
+            // with (or without) the persona keeps the prefix it was started with.
+            if (hasStarted(agent.session.snapshotEvents())) {
+              failure(res, 409, 'SESSION_STARTED', '这个会话已经开始，不能改了', '新建一个会话再选「和她一起」')
+              return
+            }
+            try {
+              engagement.set(sessionId, switched)
+            } catch (error) {
+              failure(res, 500, 'PERSIST_FAILED', '没能保存这个开关', `${describeError(error)}；刷新后重试`)
+              return
+            }
+            await onSwitch?.(sessionId)
+            send(res, 200, { ok: true, ...engagementView(agent, engagement) })
+            return
+          }
+          failure(res, 405, 'METHOD_NOT_ALLOWED', '不支持这个请求方法', '刷新页面后重试')
           return
         }
 

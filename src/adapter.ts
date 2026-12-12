@@ -8,6 +8,11 @@
  * leak into subagents. Prompt text providers are synchronous, are evaluated once
  * per assembly, and disable variable interpolation so persona prose containing
  * `{{...}}` stays literal.
+ *
+ * A gate may make the persona conditional on the Session: the sections stay
+ * installed and return an empty string while the Session is not engaged (the
+ * assembler drops empty sections), and the setup tool is installed only for an
+ * engaged one. `refresh` re-evaluates a Session the owner has just switched.
  * @module dsh-laputa
  */
 
@@ -25,15 +30,33 @@ export { carriesPersona, isTopLevelAgent, PERSONA_EXEMPT_PRESETS } from './top-l
 /** Stable section name; a scoped section shadows the same name elsewhere. */
 export const PERSONA_SECTION_NAME = 'laputa:persona'
 
+/**
+ * Which Sessions keep the persona. Absent means every agent that carries it.
+ */
+export interface PersonaGate {
+  /** Whether one Agent's Session should receive the persona surfaces. */
+  engaged(agent: Agent): boolean
+}
+
+/** Re-evaluation handle for a Session the owner switched. */
+export interface PersonaInjection {
+  /**
+   * Rebuild one Agent's persona surfaces against the current gate.
+   * @param agent - a live Agent whose Session was switched before its first turn.
+   */
+  refresh(agent: Agent): Promise<void>
+}
+
 /** Build the persona prompt section for one agent scope. */
 export function createPersonaSection(
   cache: Pick<PersonaCache, 'promptText'>,
   order: number,
+  isEngaged: () => boolean = () => true,
 ): PromptSection {
   return {
     name: PERSONA_SECTION_NAME,
     order,
-    text: () => cache.promptText(),
+    text: () => (isEngaged() ? cache.promptText() : ''),
     interpolate: false,
   }
 }
@@ -42,11 +65,12 @@ export function createPersonaSection(
 export function createOnboardingSection(
   cache: Pick<PersonaCache, 'onboardingText'>,
   order: number,
+  isEngaged: () => boolean = () => true,
 ): PromptSection {
   return {
     name: ONBOARDING_SECTION_NAME,
     order,
-    text: () => cache.onboardingText(),
+    text: () => (isEngaged() ? cache.onboardingText() : ''),
     interpolate: false,
   }
 }
@@ -61,35 +85,42 @@ type Fiber = ReturnType<Context['inject']>
  * @param ctx - plugin context providing the agent registry.
  * @param cache - persona cache backing the synchronous providers.
  * @param warn - warning sink.
+ * @param gate - optional per-Session switch; absent keeps the previous behavior.
+ * @returns the switch handle used after a Session is activated or deactivated.
  */
 export function registerPersonaInjection(
   ctx: Context,
   cache: PersonaCache,
   warn: (message: string) => void,
-): void {
+  gate?: PersonaGate,
+): PersonaInjection {
   const fibers = new Map<Agent, Fiber[]>()
+  const engagedOf = (agent: Agent): boolean => gate === undefined || gate.engaged(agent)
 
   const install = (agent: Agent): void => {
     if (!carriesPersona(agent) || fibers.has(agent)) return
     const session = cache.session(agent)
+    const isEngaged = (): boolean => engagedOf(agent)
     const installed: Fiber[] = []
 
     try {
       installed.push(agent.ctx.inject(['systemPrompt'], (scope) => {
         const base = scope.systemPrompt.getSectionOrder('DEPLOYMENT_PERSONA_PREFIX')
-        scope.systemPrompt.section(createPersonaSection(session, base + 1))
-        scope.systemPrompt.section(createOnboardingSection(session, base + 2))
+        scope.systemPrompt.section(createPersonaSection(session, base + 1, isEngaged))
+        scope.systemPrompt.section(createOnboardingSection(session, base + 2, isEngaged))
       }))
     } catch (error) {
       warn(`could not install the persona sections for ${String(agent.session.id)}: ${describeError(error)}`)
     }
 
-    try {
-      installed.push(agent.ctx.inject(['tools'], (scope) => {
-        registerPersonaTool(scope, cache)
-      }))
-    } catch (error) {
-      warn(`could not install ${INIT_TOOL_NAME} for ${String(agent.session.id)}: ${describeError(error)}`)
+    if (isEngaged()) {
+      try {
+        installed.push(agent.ctx.inject(['tools'], (scope) => {
+          registerPersonaTool(scope, cache)
+        }))
+      } catch (error) {
+        warn(`could not install ${INIT_TOOL_NAME} for ${String(agent.session.id)}: ${describeError(error)}`)
+      }
     }
 
     if (installed.length > 0) {
@@ -99,21 +130,19 @@ export function registerPersonaInjection(
     }
   }
 
-  const dispose = (agent: Agent): void => {
+  const release = async (agent: Agent): Promise<void> => {
     const pending = fibers.get(agent)
     if (pending === undefined) return
     fibers.delete(agent)
     cache.releaseSession(agent)
-    for (const fiber of pending) {
-      void fiber.dispose().catch((error: unknown) => {
-        warn(`could not dispose persona surfaces for ${String(agent.session.id)}: ${describeError(error)}`)
-      })
-    }
+    await Promise.all(pending.map(fiber => fiber.dispose().catch((error: unknown) => {
+      warn(`could not dispose persona surfaces for ${String(agent.session.id)}: ${describeError(error)}`)
+    })))
   }
 
   for (const agent of ctx.agents.list()) install(agent)
   ctx.on('agent/created', ({ agent }) => { install(agent) })
-  ctx.on('agent/disposed', ({ agent }) => { dispose(agent) })
+  ctx.on('agent/disposed', ({ agent }) => { void release(agent) })
   ctx.effect(() => async () => {
     const agents = [...fibers.keys()]
     const pending = [...fibers.values()].flat()
@@ -121,4 +150,11 @@ export function registerPersonaInjection(
     for (const agent of agents) cache.releaseSession(agent)
     await Promise.all(pending.map(fiber => fiber.dispose().catch(() => {})))
   }, 'laputa: persona surfaces')
+
+  return {
+    async refresh(agent) {
+      await release(agent)
+      install(agent)
+    },
+  }
 }

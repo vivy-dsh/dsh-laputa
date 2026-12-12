@@ -14,13 +14,16 @@
  */
 
 import type { Context } from '@deepseek-ai/cordis'
+import type { SessionId } from '@deepseek-ai/dsh-session'
 import z from '@deepseek-ai/schemastery'
+import { join } from 'node:path'
 import { registerPersonaInjection } from './adapter.ts'
 import { resolvePersonaBinding } from './binding.ts'
 import { PersonaCache } from './cache.ts'
 import { PersonaCandidates } from './candidates.ts'
 import { registerLaputaCommand, type CommandsCapability } from './command.ts'
 import { DEFAULT_MAX_PERSONA_CHARS, DEFAULT_MAX_SOURCE_BYTES } from './domain.ts'
+import { EngagementStore, ENGAGEMENT_FILE } from './engagement.ts'
 import { registerLaputaPanel } from './http.ts'
 import { revisionName, RevisionStore } from './revision.ts'
 
@@ -52,6 +55,12 @@ export interface Config {
   maxPersonaChars?: number
   /** Revision retention window; 0 or absent keeps every revision. */
   retainRevisions?: number
+  /**
+   * Whether the persona is opt-in per Session. Defaults to true: a new Session
+   * carries it only after the owner switches it on, while Sessions created
+   * before this feature keep it. False restores injection for every Session.
+   */
+  engagement?: boolean
 }
 
 /** Schemastery configuration for the persona plugin. */
@@ -63,6 +72,7 @@ export const Config: z<Config> = z.object({
   maxSourceBytes: z.number().step(1).min(1).default(DEFAULT_MAX_SOURCE_BYTES),
   maxPersonaChars: z.number().step(1).min(1).default(DEFAULT_MAX_PERSONA_CHARS),
   retainRevisions: z.number().step(1).min(0).default(0),
+  engagement: z.boolean().default(true),
 })
 
 /**
@@ -116,12 +126,33 @@ export function apply(ctx: Context, config: Config): void {
   }
 
   ctx.provide('laputaOnboarding', { ready: () => !enabled || cache.onboardingText() === '' })
-  if (enabled) registerPersonaInjection(ctx, cache, warn)
+
+  // Per-Session switch: the file freezes the cutover that keeps every Session
+  // written before this feature carrying the persona it was started with.
+  const engagement = enabled && config.engagement === true
+    ? new EngagementStore(join(binding.stateDirectory, ENGAGEMENT_FILE), warn)
+    : undefined
+  if (engagement !== undefined) {
+    engagement.open()
+    info(`engagement: per-session (cutover ${engagement.cutover})`)
+  }
+
+  const injection = enabled
+    ? registerPersonaInjection(ctx, cache, warn, engagement === undefined ? undefined : {
+        engaged: agent => engagement.engaged({
+          id: String(agent.session.id),
+          createdAt: agent.session.header.createdAt,
+        }),
+      })
+    : undefined
 
   // The panel API activates only when the host provides both services. Its
   // absence never blocks the persona reader, so headless startup still works.
   ctx.inject(['webServer', 'connection'], (scope) => {
-    scope.effect(() => registerLaputaPanel(scope, cache, candidates), 'laputa: panel api')
+    scope.effect(() => registerLaputaPanel(scope, cache, candidates, engagement, async (sessionId) => {
+      const agent = ctx.agents.get(sessionId as SessionId)
+      if (agent !== undefined) await injection?.refresh(agent)
+    }), 'laputa: panel api')
   })
   ctx.inject(['webServer'], (scope) => {
     scope.effect(async () => {

@@ -942,6 +942,192 @@ window.__ModuleLoader__.load({
         typeof props?.renderSlot === 'function' ? props.renderSlot('settings.laputa.item', {}) : null)
     }
 
+    /* ---- per-Session engagement: the hero switch and the header chip ---- */
+
+    const ENGAGE_ID = 'dsh-laputa-engage'
+    const ENGAGE_EVENT = 'dsh-laputa/engagement'
+    const ENGAGE_TEXT = '和她一起'
+    const CHIP_TEXT = '她正在做'
+
+    const ENGAGE_CSS = `
+      .diva-engage{--de-line:var(--dsw-alias-border-l3,rgba(127,127,127,.4));appearance:none;box-sizing:border-box;display:inline-flex;align-items:center;gap:6px;margin:0;padding:0 11px;height:26px;border:.5px solid var(--de-line);border-radius:999px;background:transparent;color:var(--dsw-alias-label-secondary,rgba(0,0,0,.6));font-family:var(--vivy-sans,"Segoe UI","PingFang SC",sans-serif);font-size:12px;font-weight:500;line-height:1;letter-spacing:.04em;white-space:nowrap;cursor:pointer;transition:background .15s ease,color .15s ease,border-color .15s ease}
+      .diva-engage:hover:not(:disabled){background:var(--dsw-alias-interactive-bg-hover,rgba(127,127,127,.1));color:var(--dsw-alias-label-primary)}
+      .diva-engage:focus-visible{outline:2px solid var(--dsw-alias-brand-primary,#2f6fed);outline-offset:3px}
+      .diva-engage[data-engaged="1"]{border-color:var(--dsw-alias-brand-primary,#2f6fed);color:var(--dsw-alias-label-primary)}
+      .diva-engage[data-engaged="1"]::before{content:"";flex:none;width:6px;height:6px;border-radius:50%;background:var(--dsw-alias-brand-primary,#2f6fed)}
+      .diva-engage[data-state="locked"],.diva-engage[data-state="busy"]{cursor:default;opacity:.55}
+      .diva-engage[data-state="error"]{border-color:var(--dsw-alias-state-error-primary,#c43b3b);color:var(--dsw-alias-state-error-primary,#c43b3b)}
+      .diva-engaged{display:inline-flex;align-items:center;gap:5px;padding:0 8px;height:22px;border-radius:999px;background:var(--dsw-alias-state-business-tertiary,rgba(127,127,127,.08));color:var(--dsw-alias-label-secondary,rgba(0,0,0,.6));font-family:var(--vivy-sans,"Segoe UI","PingFang SC",sans-serif);font-size:11.5px;line-height:1;letter-spacing:.04em;white-space:nowrap}
+      .diva-engaged::before{content:"";flex:none;width:6px;height:6px;border-radius:50%;background:var(--dsw-alias-brand-primary,#2f6fed)}
+    `
+
+    function ensureEngageStyle() {
+      if (typeof document === 'undefined') return
+      if (document.querySelector('style[data-plugin="dsh-laputa-engage"]') !== null) return
+      const style = document.createElement('style')
+      style.setAttribute('data-plugin', 'dsh-laputa-engage')
+      style.textContent = ENGAGE_CSS
+      document.head.appendChild(style)
+    }
+
+    /* One owner for the visible state of both surfaces: the hero button and the
+       header chip read the same fetch, and a switch announces itself so the chip
+       does not wait for a remount. */
+    const engagementView = { sessionId: '', state: 'idle', engaged: false, error: '' }
+
+    function paintEngage(button) {
+      if (button === null || button === undefined) return
+      const state = engagementView.state
+      button.dataset.state = state
+      // Engaged is its own attribute: a locked Session still shows the persona
+      // is on, it just cannot be switched any more.
+      button.dataset.engaged = engagementView.engaged ? '1' : '0'
+      button.disabled = state === 'locked' || state === 'busy'
+      button.setAttribute('aria-pressed', engagementView.engaged ? 'true' : 'false')
+      button.textContent = ENGAGE_TEXT
+      button.title = state === 'locked'
+        ? (engagementView.engaged ? '这个会话已经开始，人格一直加载着，不能改了' : '这个会话已经开始，不能改了')
+        : state === 'busy'
+          ? '正在保存…'
+          : state === 'error'
+            ? engagementView.error || '没能读取这个会话的状态'
+            : engagementView.engaged
+              ? '已激活：这个会话加载人格，点一下取消'
+              : '激活这个会话的人格'
+    }
+
+    function announceEngagement(sessionId, engaged) {
+      if (typeof window === 'undefined' || typeof window.dispatchEvent !== 'function') return
+      window.dispatchEvent(new CustomEvent(ENGAGE_EVENT, { detail: { sessionId, engaged } }))
+    }
+
+    async function loadEngagement(sessionId) {
+      engagementView.sessionId = sessionId
+      try {
+        const data = await api(`/engagement?sessionId=${encodeURIComponent(sessionId)}`)
+        if (engagementView.sessionId !== sessionId) return
+        engagementView.engaged = data.engaged === true
+        engagementView.state = data.locked === true ? 'locked' : engagementView.engaged ? 'on' : 'idle'
+        engagementView.error = ''
+      } catch (cause) {
+        if (engagementView.sessionId !== sessionId) return
+        engagementView.state = 'error'
+        engagementView.error = cause?.message || ''
+      }
+    }
+
+    async function toggleEngagement() {
+      const sessionId = engagementView.sessionId
+      if (sessionId === '' || engagementView.state === 'locked' || engagementView.state === 'busy') return
+      const next = !engagementView.engaged
+      engagementView.state = 'busy'
+      paintEngage(document.getElementById(ENGAGE_ID))
+      try {
+        const data = await api('/engagement', {
+          method: 'POST',
+          body: JSON.stringify({ sessionId, engaged: next }),
+        })
+        if (engagementView.sessionId !== sessionId) return
+        engagementView.engaged = data.engaged === true
+        engagementView.state = data.locked === true ? 'locked' : engagementView.engaged ? 'on' : 'idle'
+        engagementView.error = ''
+        announceEngagement(sessionId, engagementView.engaged)
+      } catch (cause) {
+        if (engagementView.sessionId !== sessionId) return
+        engagementView.state = 'error'
+        engagementView.error = cause?.message || ''
+      }
+      paintEngage(document.getElementById(ENGAGE_ID))
+    }
+
+    /**
+     * Place the switch right of the wordmark. The headline is chrome the skin
+     * draws, and the Session id rides the conversation root, so both anchors are
+     * read from the live DOM instead of the React tree.
+     */
+    function mountEngage() {
+      if (typeof document === 'undefined' || document.body === null) return
+      const headline = document.querySelector('[class*="headline"]')
+      const group = headline === null
+        ? null
+        : headline.querySelector('[class*="titleGroup"]')
+          ?? headline.querySelector('[class*="headlineText"]')?.parentElement
+      const sessionId = group?.closest('[data-conversation-session]')?.getAttribute('data-conversation-session') ?? ''
+      const existing = document.getElementById(ENGAGE_ID)
+      if (group === null || group === undefined || sessionId === '') {
+        if (existing !== null) existing.remove()
+        engagementView.sessionId = ''
+        engagementView.state = 'idle'
+        return
+      }
+      if (existing !== null && existing.parentElement === group && engagementView.sessionId === sessionId) {
+        paintEngage(existing)
+        return
+      }
+      ensureEngageStyle()
+      const button = existing ?? document.createElement('button')
+      button.id = ENGAGE_ID
+      button.type = 'button'
+      button.className = 'diva-engage'
+      if (button.dataset.bound !== '1') {
+        button.dataset.bound = '1'
+        button.addEventListener('click', () => { void toggleEngagement() })
+      }
+      if (existing !== null && existing.parentElement !== group) existing.remove()
+      group.appendChild(button)
+      paintEngage(button)
+      void loadEngagement(sessionId).then(() => {
+        const current = document.getElementById(ENGAGE_ID)
+        if (current !== null) paintEngage(current)
+      })
+    }
+
+    function startEngageWatcher() {
+      if (typeof document === 'undefined' || document.body === null) return
+      mountEngage()
+      // The hero may mount before or after this module loads: one more pass once
+      // the document settles, then every DOM change goes through the observer.
+      if (typeof window !== 'undefined' && typeof window.addEventListener === 'function') {
+        window.addEventListener('load', () => { mountEngage() }, { once: true })
+      }
+      if (typeof MutationObserver === 'undefined') return
+      let queued = null
+      new MutationObserver(() => {
+        if (queued !== null) return
+        queued = setTimeout(() => {
+          queued = null
+          mountEngage()
+        }, 300)
+      }).observe(document.body, { childList: true, subtree: true })
+    }
+
+    /** The header chip: present only while this Session carries the persona. */
+    function EngagedChip(props) {
+      const sessionId = typeof props?.sessionId === 'string' ? props.sessionId : ''
+      const [engaged, setEngaged] = useState(false)
+      useEffect(() => {
+        if (sessionId === '') {
+          setEngaged(false)
+          return undefined
+        }
+        let alive = true
+        api(`/engagement?sessionId=${encodeURIComponent(sessionId)}`)
+          .then(data => { if (alive) setEngaged(data.engaged === true) })
+          .catch(() => { if (alive) setEngaged(false) })
+        const listen = event => {
+          const detail = event?.detail
+          if (detail?.sessionId === sessionId) setEngaged(detail.engaged === true)
+        }
+        window.addEventListener(ENGAGE_EVENT, listen)
+        return () => {
+          alive = false
+          window.removeEventListener(ENGAGE_EVENT, listen)
+        }
+      }, [sessionId])
+      if (!engaged) return null
+      return h('span', { className: 'diva-engaged', title: '这个会话和她一起：人格已加载' }, CHIP_TEXT)
+    }
+
     return {
       inject: ['slots'],
       apply(ctx) {
@@ -955,6 +1141,13 @@ window.__ModuleLoader__.load({
         ctx.slots.inject('sidebar.panellist', () => ctx.slots.register(
           { name: 'sidebar.panellist', id: 'laputa', order: 14, label: () => '人格' }, Icon,
         ))
+        // The state chip rides the Session header; the hero switch is placed by
+        // `startEngageWatcher` because the headline keeps no slot of its own.
+        ctx.slots.inject('conversation.session.header.actions', () => ctx.slots.register(
+          { name: 'conversation.session.header.actions', id: 'laputa-engaged', order: -10, inject: () => ({}) },
+          EngagedChip,
+        ))
+        startEngageWatcher()
       },
     }
   },

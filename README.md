@@ -299,6 +299,32 @@ is still archived, not revived.
 - Only top-level agents receive the sections and the tool; subagents and
   delegated sessions do not.
 
+## Per-Session engagement
+
+Since 2026-12-12 the persona is opt-in per Session. A new Session starts
+**without** it; the hero switch 「和她一起」 (right of the wordmark, and the same
+Session's header chip 「她正在做」 once on) activates it before the first Turn.
+The first Turn fixes the choice: the switch refuses afterwards with `409`, so a
+conversation never changes its prompt prefix halfway through.
+
+- State: `$DSH_HOME/laputa/.state/<personaId>/engagement.json` (`0600`, atomic
+  replace). It holds the Sessions switched on or off plus the `cutover` instant
+  frozen at first boot. A Session created before `cutover` keeps the persona it
+  was written with; deleting the file therefore returns to that default.
+- Gate: the two persona sections stay installed and return an empty string while
+  a Session is off (the assembler drops empty sections), and `laputa_init` is
+  installed only for an engaged one. Memory providers are unaffected: they own
+  their own sections.
+- API: `GET /dsh-laputa/api/engagement?sessionId=` reports
+  `{ engaged, locked, cutover }`; `POST` with `{ sessionId, engaged }` writes the
+  switch, `409 SESSION_STARTED` once a Turn has run.
+- `engagement: false` in the profile entry restores injection for every Session.
+- Only live Sessions answer the route; a Session nobody has open has no panel to
+  serve and answers `404`.
+
+Known limit: the switch is authoritative on the Host but the browser does not
+poll, so a second tab sees the old chip until it remounts.
+
 ## Disable
 
 Set `enabled: false` in the profile `- id: laputa` entry and restart, or stop

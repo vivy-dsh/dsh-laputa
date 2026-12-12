@@ -8,6 +8,7 @@ import { afterEach, describe, expect, it } from 'vitest'
 import { resolvePersonaBinding, type PersonaBinding } from '../src/binding.ts'
 import { PersonaCache, type PersonaLimits } from '../src/cache.ts'
 import { PersonaCandidates } from '../src/candidates.ts'
+import { EngagementStore } from '../src/engagement.ts'
 import { PANEL_PREFIX, registerLaputaPanel } from '../src/http.ts'
 import { readPersonaDraft, RevisionStore } from '../src/revision.ts'
 import { removeDir, tempDir, writePersona } from './helpers.ts'
@@ -65,11 +66,15 @@ function harness(cache: PersonaCache, options: {
   connection?: boolean
   reject?: unknown
   configEditor?: unknown
+  agents?: { get(id: string): unknown }
+  engagement?: EngagementStore
+  onSwitch?: (sessionId: string) => Promise<void>
 } = {}) {
   let handler: Handler | undefined
   const ctx = {
     get: (key: string) => {
       if (key === 'configEditor') return options.configEditor
+      if (key === 'agents') return options.agents
       if (key === 'webServer') {
         return {
           register(route: { handler: Handler }) {
@@ -86,7 +91,7 @@ function harness(cache: PersonaCache, options: {
       return undefined
     },
   } as unknown as Context
-  registerLaputaPanel(ctx, cache)
+  registerLaputaPanel(ctx, cache, new PersonaCandidates(cache), options.engagement, options.onSwitch)
 
   async function call(
     method: string,
@@ -638,5 +643,134 @@ describe('panel revision API', () => {
     const live = (await call('GET', '/status')).body.status
     await call('POST', '/rollback', { targetRevision: 1, expectedBaseRevision: 2, expectedDraftDigest: live.draftDigest })
     expect(store.readRevision(3).manifest.source).toEqual({ actor: 'panel' })
+  })
+})
+
+function liveAgent(id: string, options: { createdAt?: number, started?: boolean } = {}) {
+  return {
+    session: {
+      id,
+      header: { createdAt: options.createdAt ?? 0 },
+      snapshotEvents: () => (options.started === true ? [{ type: 'turn/start' }] : [{ type: 'session/title' }]),
+    },
+  }
+}
+
+function engageFixture() {
+  const root = tempDir()
+  dirs.push(root)
+  const directory = join(root, 'persona')
+  writePersona(directory)
+  const binding = resolvePersonaBinding({ personaId: 'vivy', sourceDir: directory })
+  const cache = new PersonaCache(binding, LIMITS)
+  cache.load()
+  const engagement = new EngagementStore(join(root, 'state', 'engagement.json'), () => {}, () => Date.parse('2026-12-12T04:00:00.000Z'))
+  engagement.open()
+  const agents = new Map<string, unknown>()
+  const switched: string[] = []
+  const { call } = harness(cache, {
+    agents: { get: id => agents.get(id) },
+    engagement,
+    onSwitch: async (id) => { switched.push(id) },
+  })
+  return { engagement, agents, switched, call }
+}
+
+describe('engagement route', () => {
+  it('reports engaged, locked and the cutover for one open Session', async () => {
+    const { call, agents, engagement } = engageFixture()
+    agents.set('session-a', liveAgent('session-a', { createdAt: Date.parse(engagement.cutover) }))
+    const reply = await call('GET', '/engagement?sessionId=session-a')
+    expect(reply.status).toBe(200)
+    expect(reply.body).toMatchObject({
+      ok: true, sessionId: 'session-a', engaged: false, locked: false, cutover: engagement.cutover,
+    })
+  })
+
+  it('keeps a Session created before the cutover engaged by default', async () => {
+    const { call, agents, engagement } = engageFixture()
+    agents.set('old', liveAgent('old', { createdAt: Date.parse(engagement.cutover) - 1000 }))
+    const reply = await call('GET', '/engagement?sessionId=old')
+    expect(reply.body.engaged).toBe(true)
+  })
+
+  it('rejects a request without a session id', async () => {
+    const { call } = engageFixture()
+    expect((await call('GET', '/engagement')).status).toBe(400)
+  })
+
+  it('reports a Session nobody has open as not found', async () => {
+    const { call } = engageFixture()
+    expect((await call('GET', '/engagement?sessionId=missing')).status).toBe(404)
+  })
+
+  it('records a switch and re-evaluates that Session', async () => {
+    const { call, agents, switched } = engageFixture()
+    agents.set('session-a', liveAgent('session-a', { createdAt: Date.parse('2026-12-13T00:00:00.000Z') }))
+    const reply = await call('POST', '/engagement', { sessionId: 'session-a', engaged: true }, { origin: 'http://127.0.0.1:3082' })
+    expect(reply.status).toBe(200)
+    expect(reply.body.engaged).toBe(true)
+    expect(switched).toEqual(['session-a'])
+    expect((await call('GET', '/engagement?sessionId=session-a')).body.engaged).toBe(true)
+  })
+
+  it('refuses to switch a Session after its first Turn', async () => {
+    const { call, agents, engagement } = engageFixture()
+    const createdAt = Date.parse('2026-12-13T00:00:00.000Z')
+    agents.set('started', liveAgent('started', { createdAt, started: true }))
+    const reply = await call('POST', '/engagement', { sessionId: 'started', engaged: true }, { origin: 'http://127.0.0.1:3082' })
+    expect(reply.status).toBe(409)
+    expect(reply.body.code).toBe('SESSION_STARTED')
+    expect(engagement.engaged({ id: 'started', createdAt })).toBe(false)
+  })
+
+  it('rejects a malformed body', async () => {
+    const { call, agents } = engageFixture()
+    agents.set('session-a', liveAgent('session-a'))
+    const extra = await call('POST', '/engagement', { sessionId: 'session-a', engaged: true, force: true }, { origin: 'http://127.0.0.1:3082' })
+    expect(extra.status).toBe(400)
+    const wrong = await call('POST', '/engagement', { sessionId: 'session-a', engaged: 'yes' }, { origin: 'http://127.0.0.1:3082' })
+    expect(wrong.status).toBe(400)
+  })
+
+  it('requires a same-origin POST', async () => {
+    const { call, agents } = engageFixture()
+    agents.set('session-a', liveAgent('session-a'))
+    expect((await call('POST', '/engagement', { sessionId: 'session-a', engaged: true })).status).toBe(403)
+  })
+
+  it('requires JSON', async () => {
+    const { call, agents } = engageFixture()
+    agents.set('session-a', liveAgent('session-a'))
+    const reply = await call('POST', '/engagement', { sessionId: 'session-a', engaged: true }, {
+      origin: 'http://127.0.0.1:3082',
+      'content-type': 'text/plain',
+    })
+    expect(reply.status).toBe(415)
+  })
+
+  it('answers 503 when per-session activation is off', async () => {
+    const { cache } = fixture()
+    const { call } = harness(cache)
+    expect((await call('GET', '/engagement?sessionId=x')).status).toBe(503)
+  })
+
+  it('reports a storage failure instead of claiming success', async () => {
+    const root = tempDir()
+    dirs.push(root)
+    writeFileSync(join(root, 'blocked'), 'occupied', { mode: 0o600 })
+    const cache = fixture().cache
+    const broken = new EngagementStore(join(root, 'blocked', 'engagement.json'), () => {}, () => 0)
+    broken.open()
+    const agents = new Map<string, unknown>([['session-a', liveAgent('session-a')]])
+    const { call } = harness(cache, { agents: { get: id => agents.get(id) }, engagement: broken })
+    const reply = await call('POST', '/engagement', { sessionId: 'session-a', engaged: true }, { origin: 'http://127.0.0.1:3082' })
+    expect(reply.status).toBe(500)
+    expect(reply.body.code).toBe('PERSIST_FAILED')
+  })
+
+  it('answers 405 for other methods', async () => {
+    const { call } = engageFixture()
+    expect((await call('DELETE', '/engagement')).status).toBe(405)
   })
 })

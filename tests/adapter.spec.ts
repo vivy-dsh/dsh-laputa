@@ -50,23 +50,39 @@ function fakeAgent(options: {
       inject(dependencies: string[], install: (scope: unknown) => void) {
         injectedWith.push(dependencies)
         if (entry.failInstall) throw new Error('inject failed')
+        const ownSections: PromptSection[] = []
+        const ownTools: Array<{ name: string }> = []
         const scope: Record<string, unknown> = {
           systemPrompt: {
             getSectionOrder: () => 0,
-            section: (section: PromptSection) => { sections.push(section) },
+            section: (section: PromptSection) => {
+              sections.push(section)
+              ownSections.push(section)
+            },
           },
         }
         if (options.noTools !== true) {
           scope.tools = {
             register(definition: { name: string }) {
               tools.push(definition)
+              ownTools.push(definition)
               return () => {}
             },
           }
         }
         install(scope)
         return {
-          dispose: async () => { entry.disposed += 1 },
+          dispose: async () => {
+            entry.disposed += 1
+            for (const section of ownSections) {
+              const at = sections.indexOf(section)
+              if (at >= 0) sections.splice(at, 1)
+            }
+            for (const tool of ownTools) {
+              const at = tools.indexOf(tool)
+              if (at >= 0) tools.splice(at, 1)
+            }
+          },
         }
       },
     },
@@ -176,8 +192,13 @@ function pinningCache(initial = 'r1'): FakeCache & {
   }
 }
 
-function install(context: FakeContext, cache: FakeCache, warn = () => {}) {
-  registerPersonaInjection(context.ctx, cache as never, warn)
+function install(
+  context: FakeContext,
+  cache: FakeCache,
+  warn: (message: string) => void = () => {},
+  gate?: { engaged(agent: Agent): boolean },
+) {
+  return registerPersonaInjection(context.ctx, cache as never, warn, gate)
 }
 
 function sectionText(section: PromptSection | undefined): string {
@@ -400,5 +421,71 @@ describe('injection registration', () => {
     const context = fakeContext([entry])
     install(context, cache, () => {})
     expect(cache.hasSession(entry.agent)).toBe(false)
+  })
+})
+
+describe('per-session engagement', () => {
+  function gate(initial: boolean) {
+    let on = initial
+    return {
+      gate: { engaged: (_agent: Agent) => on },
+      set(value: boolean) { on = value },
+    }
+  }
+
+  it('keeps the sections installed but empty while the Session is not engaged', () => {
+    const entry = fakeAgent({ id: 'off' })
+    const context = fakeContext([entry])
+    install(context, fakeCache('persona', 'onboarding'), () => {}, gate(false).gate)
+    expect(entry.sections).toHaveLength(2)
+    expect(entry.sections.map(sectionText)).toEqual(['', ''])
+    expect(entry.tools).toHaveLength(0)
+  })
+
+  it('emits the persona and the setup tool for an engaged Session', () => {
+    const entry = fakeAgent({ id: 'on' })
+    const context = fakeContext([entry])
+    install(context, fakeCache('persona', 'onboarding'), () => {}, gate(true).gate)
+    expect(entry.sections.map(sectionText)).toEqual(['persona', 'onboarding'])
+    expect(entry.tools.map(tool => tool.name)).toEqual([INIT_TOOL_NAME])
+  })
+
+  it('drops and restores the persona without reinstalling while the switch flips', () => {
+    const entry = fakeAgent({ id: 's' })
+    const context = fakeContext([entry])
+    const switcher = gate(false)
+    install(context, fakeCache('persona'), () => {}, switcher.gate)
+    expect(sectionText(entry.sections[0])).toBe('')
+
+    switcher.set(true)
+    expect(sectionText(entry.sections[0])).toBe('persona')
+  })
+
+  it('installs the setup tool on refresh and removes it when the switch is turned back off', async () => {
+    const entry = fakeAgent({ id: 's' })
+    const context = fakeContext([entry])
+    const switcher = gate(false)
+    const injection = install(context, fakeCache('persona'), () => {}, switcher.gate)
+    expect(entry.tools).toHaveLength(0)
+
+    switcher.set(true)
+    await injection.refresh(entry.agent)
+    expect(entry.tools.map(tool => tool.name)).toEqual([INIT_TOOL_NAME])
+    expect(sectionText(entry.sections[0])).toBe('persona')
+
+    switcher.set(false)
+    await injection.refresh(entry.agent)
+    expect(entry.tools).toHaveLength(0)
+    expect(sectionText(entry.sections[0])).toBe('')
+  })
+
+  it('leaves an exempt Session without persona surfaces whatever the switch says', async () => {
+    const worker = fakeAgent({ id: 'worker', preset: 'dsh-superagent-worker' })
+    const context = fakeContext([worker])
+    const injection = install(context, fakeCache('persona'), () => {}, gate(true).gate)
+    expect(worker.sections).toHaveLength(0)
+    await injection.refresh(worker.agent)
+    expect(worker.sections).toHaveLength(0)
+    expect(worker.tools).toHaveLength(0)
   })
 })

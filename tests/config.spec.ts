@@ -66,4 +66,10 @@ describe('config defaults', () => {
     expect(() => Config({ retainRevisions: -1 } as never)).toThrow()
     expect(() => Config({ retainRevisions: 1.5 } as never)).toThrow()
   })
+
+  it('opts into per-session engagement by default and lets a profile turn it off', () => {
+    expect(Config(base as never).engagement).toBe(true)
+    expect(Config({ engagement: false } as never).engagement).toBe(false)
+    expect(() => Config({ engagement: 'no' } as never)).toThrow()
+  })
 })
