@@ -58,6 +58,51 @@ describe('immutable persona candidates', () => {
     expect(revisions.loadCurrent()?.revision).toBe(1)
     expect(owner.status(candidate.candidateId).status).toBe('pending')
   })
+  it('approves pending proposals across and within files after an earlier approval moved the draft', () => {
+    const { directory, owner, revisions } = fixture()
+    const baseline = owner.baseline()
+    const baseFiles = baseline.files as Record<string, string>
+    const stage = (requestId: string, name: 'IDENTITY.MD' | 'DREAM.MD' | 'RELATIONSHIP.MD', line: string) =>
+      owner.stage({ requestId, subjectId: 's', evidenceIds: [`e-${requestId}`], summary: requestId,
+        files: { [name]: `${baseFiles[name]}\n- ${line}\n` },
+        expectedBaseRevision: baseline.revision!, expectedDraftDigest: baseline.draftDigest } as CandidateInput)
+    const first = stage('first', 'IDENTITY.MD', '第一条')
+    const second = stage('second', 'DREAM.MD', '第二条')
+    const third = stage('third', 'RELATIONSHIP.MD', '第三条')
+    const fourth = stage('fourth', 'IDENTITY.MD', '第四条')
+    // First approval syncs IDENTITY into the draft. The other three were staged against the old
+    // draft and must still be approvable; only the candidate's own change is replayed each time.
+    expect(owner.decide(first.candidateId, first.candidateDigest, 'approve').status).toBe('approved')
+    expect(owner.decide(second.candidateId, second.candidateDigest, 'approve').status).toBe('approved')
+    expect(owner.decide(third.candidateId, third.candidateDigest, 'approve').status).toBe('approved')
+    expect(owner.decide(fourth.candidateId, fourth.candidateDigest, 'approve').status).toBe('approved')
+    const head = revisions.loadCurrent()!
+    expect(head.revision).toBe(5)
+    expect(head.files['IDENTITY.MD'].toString('utf8')).toContain('- 第一条')
+    expect(head.files['IDENTITY.MD'].toString('utf8')).toContain('- 第四条')
+    expect(head.files['DREAM.MD'].toString('utf8')).toContain('- 第二条')
+    expect(head.files['RELATIONSHIP.MD'].toString('utf8')).toContain('- 第三条')
+    for (const name of ['IDENTITY.MD', 'DREAM.MD', 'RELATIONSHIP.MD'] as const) {
+      expect(readFileSync(join(directory, name), 'utf8')).toBe(head.files[name].toString('utf8'))
+    }
+  })
+  it('still refuses when the draft has an unpublished edit outside the proposal after an approval', () => {
+    const { directory, owner, revisions } = fixture()
+    const baseline = owner.baseline()
+    const baseFiles = baseline.files as Record<string, string>
+    const stage = (requestId: string, name: 'IDENTITY.MD' | 'RELATIONSHIP.MD', line: string) =>
+      owner.stage({ requestId, subjectId: 's', evidenceIds: [`e-${requestId}`], summary: requestId,
+        files: { [name]: `${baseFiles[name]}\n- ${line}\n` },
+        expectedBaseRevision: baseline.revision!, expectedDraftDigest: baseline.draftDigest } as CandidateInput)
+    const relationship = stage('rel', 'RELATIONSHIP.MD', '已批准的关系')
+    const identity = stage('id', 'IDENTITY.MD', '待批准的身份')
+    expect(owner.decide(relationship.candidateId, relationship.candidateDigest, 'approve').status).toBe('approved')
+    // The approval moved the draft to r2. A later hand edit in another file is still unpublished.
+    writeFileSync(join(directory, 'DARK.MD'), 'a fear the reviewer never published')
+    expect(() => owner.decide(identity.candidateId, identity.candidateDigest, 'approve')).toThrow('draft changed')
+    expect(revisions.loadCurrent()!.revision).toBe(2)
+    expect(owner.status(identity.candidateId).status).toBe('pending')
+  })
   it('replays only the proposal\'s own lines when the owner changed a different line', () => {
     const { directory, owner, revisions } = fixture()
     // A five-line file, so the proposal and the owner can touch different lines. (On a one-line file

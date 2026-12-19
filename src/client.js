@@ -266,14 +266,17 @@ window.__ModuleLoader__.load({
         } catch (err) {
           setError(err.code === 'DRAFT_STALE'
             ? `${err.message}。请用「版本 → 回滚」恢复当前版本，或重新编辑草稿后再发布。`
-            : `${err.message}。当前人格或草稿可能已改变，请重新生成提案。`)
+            : err.code === 'FILE_CHANGED'
+              ? `${err.message}。草稿里有未发布的改动，先处理草稿再回来批准；这条提案本身不需要重新生成。`
+              : err.message)
         }
         finally { setBusy(false) }
       }
       const changed = (detail?.changedFiles ?? []).filter(Boolean)
       return h('div', { className: 'lp-stack' },
         h('section', { className: 'lp-card' },
-          h('div', { className: 'lp-card-title' }, '人格进化提案',
+          h('div', { className: 'lp-card-title' },
+            items === null ? '人格进化提案' : `人格进化提案 · ${items.filter(item => item.status === 'pending').length} 条待批`,
             h('button', { className: 'lp-btn', disabled: busy, onClick: refresh }, '刷新')),
           h('p', { className: 'lp-note' }, '一条提案只改一份人格文件。批准即发布为新的 revision；若草稿里有人工编辑，会保留你的修改并提示。已有会话继续使用原版本。'),
           error ? h('p', { role: 'alert', className: 'lp-inline-error' }, error) : null,
@@ -947,7 +950,7 @@ window.__ModuleLoader__.load({
     const ENGAGE_ID = 'dsh-laputa-engage'
     const ENGAGE_EVENT = 'dsh-laputa/engagement'
     const ENGAGE_TEXT = '和她一起'
-    const CHIP_TEXT = '她正在做'
+    const CHIP_TEXT = '人格已加载'
 
     const ENGAGE_CSS = `
       .diva-engage{--de-line:var(--dsw-alias-border-l3,rgba(127,127,127,.4));appearance:none;box-sizing:border-box;display:inline-flex;align-items:center;gap:6px;margin:0;padding:0 11px;height:26px;border:.5px solid var(--de-line);border-radius:999px;background:transparent;color:var(--dsw-alias-label-secondary,rgba(0,0,0,.6));font-family:var(--vivy-sans,"Segoe UI","PingFang SC",sans-serif);font-size:12px;font-weight:500;line-height:1;letter-spacing:.04em;white-space:nowrap;cursor:pointer;transition:background .15s ease,color .15s ease,border-color .15s ease}

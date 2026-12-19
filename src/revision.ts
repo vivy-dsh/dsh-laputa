@@ -547,12 +547,14 @@ export class RevisionStore {
       // An unpublished draft edit is the same human already writing those lines: it can only block,
       // and only the file the proposal changes. A revision published since the proposal — or the
       // draft sync that follows it — may already carry the change at another place in the file.
+      // Compare untouched files with today's revision, not the candidate's old base: a previous
+      // approval has already synced that revision into the draft, and that is not a human edit.
       const draft = readPersonaDraft(this.binding, this.limits)
       if (draft.initialized && input.expectedDraftDigest !== '' && draft.digest !== input.expectedDraftDigest) {
         const changed = ASSEMBLY_FILES.filter(name => !(input.files[name] ?? Buffer.alloc(0)).equals(input.baseFiles[name] ?? Buffer.alloc(0)))
         const untouched = ASSEMBLY_FILES.filter(name => !changed.includes(name))
-        // An unrelated draft edit or a newer revision published on those files: refuse, never overwrite.
-        if (untouched.some(name => !(draft.files[name] ?? Buffer.alloc(0)).equals(input.baseFiles[name] ?? Buffer.alloc(0)))) {
+        // An unrelated draft edit is still unpublished: refuse, never overwrite.
+        if (untouched.some(name => !(draft.files[name] ?? Buffer.alloc(0)).equals(current.files[name] ?? Buffer.alloc(0)))) {
           throw new PersonaError('persona_file_changed', 'draft changed since proposal creation')
         }
       }
