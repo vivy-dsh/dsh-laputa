@@ -19,7 +19,7 @@ export function isTopLevelAgent(agent: Pick<Agent, 'session'>): boolean {
  * they are the same model wearing a different job, and giving them a persona would make a
  * dispatched worker speak in the first person about work it only executes.
  */
-export const PERSONA_EXEMPT_PRESETS: readonly string[] = ['dsh-superagent-worker']
+export const PERSONA_EXEMPT_PRESETS: readonly string[] = ['dsh-superagent-worker', 'dsh-daily-deputy']
 
 /**
  * Whether this agent should receive the persona sections and the setup tool:
