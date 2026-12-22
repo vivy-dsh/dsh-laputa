@@ -272,20 +272,22 @@ export function registerLaputaPanel(
       }
 
       const connection = ctx.get('connection') as PanelConnection | undefined
-      if (connection === undefined || typeof connection.requestRejection !== 'function') {
+      if (connection == null) {
         failure(res, 503, 'AUTH_UNAVAILABLE', '会话验证不可用', '检查 DSH 连接服务')
         return
       }
-      const rejection = connection.requestRejection(req)
-      if (rejection !== undefined && rejection !== null && rejection !== false) {
-        failure(
-          res,
-          typeof rejection === 'number' ? rejection : 403,
-          'AUTH_REJECTED',
-          '会话未通过验证',
-          '重新打开本地面板链接',
-        )
-        return
+      if (typeof connection.requestRejection === 'function') {
+        const rejection = connection.requestRejection(req)
+        if (rejection !== undefined && rejection !== null && rejection !== false) {
+          failure(
+            res,
+            typeof rejection === 'number' ? rejection : 403,
+            'AUTH_REJECTED',
+            '会话未通过验证',
+            '重新打开本地面板链接',
+          )
+          return
+        }
       }
 
       const url = new URL(req.url ?? '/', 'http://127.0.0.1')
